@@ -15,24 +15,36 @@ import (
 
 	"github.com/goutamkumar/golang_restapi_postgresql_test1/internal/models"
 	"github.com/goutamkumar/golang_restapi_postgresql_test1/internal/repository"
+	"github.com/goutamkumar/golang_restapi_postgresql_test1/internal/services"
 	"github.com/goutamkumar/golang_restapi_postgresql_test1/internal/utils"
 )
 
 // CartHandler holds the dependencies for cart operations.
 type CartHandler struct {
-	cartRepo    repository.CartRepository
-	productRepo repository.ProductRepository
-	orderRepo   repository.OrderRepository
-	redisClient *redis.Client
+	cartRepo           repository.CartRepository
+	productRepo        repository.ProductRepository
+	orderRepo          repository.OrderRepository
+	redisClient        *redis.Client
+	allocator          *repository.InventoryAllocationService
+	fulfillmentService *services.FulfillmentService
 }
 
 // NewCartHandler initializes a new CartHandler.
-func NewCartHandler(cartRepo repository.CartRepository, productRepo repository.ProductRepository, orderRepo repository.OrderRepository, redisClient *redis.Client) *CartHandler {
+func NewCartHandler(
+	cartRepo repository.CartRepository,
+	productRepo repository.ProductRepository,
+	orderRepo repository.OrderRepository,
+	redisClient *redis.Client,
+	allocator *repository.InventoryAllocationService,
+	fulfillmentService *services.FulfillmentService,
+) *CartHandler {
 	return &CartHandler{
-		cartRepo:    cartRepo,
-		productRepo: productRepo,
-		orderRepo:   orderRepo,
-		redisClient: redisClient,
+		cartRepo:           cartRepo,
+		productRepo:        productRepo,
+		orderRepo:          orderRepo,
+		redisClient:        redisClient,
+		allocator:          allocator,
+		fulfillmentService: fulfillmentService,
 	}
 }
 

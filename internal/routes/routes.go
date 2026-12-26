@@ -27,17 +27,19 @@ func SetRoutes(r *gin.Engine, h HandlerConfig) {
 		users.POST("/register", h.UserHandler.Register)
 		users.POST("/login", h.UserHandler.Login)
 		users.POST("/password/forgot", h.UserHandler.SendOtpRequest)
+		users.POST("/password/resend", h.UserHandler.ResendOtpRequest)
 		users.POST("/password/verify", h.UserHandler.VerifyOtpRequest)
 		users.POST("/password/reset", h.UserHandler.PasswordReset)
 
 		// Protected routes
-		protectedUsers := users.Group("") // Group("") prevents double slashes (//)
+		protectedUsers := users.Group("")
 		protectedUsers.Use(middleware.AuthMiddleware())
 		{
 			protectedUsers.GET("/all", h.UserHandler.GetAllUsers)
+			protectedUsers.GET("/search", h.UserHandler.GetFilterAndSearchUsers)
 			protectedUsers.GET("/userprofile", h.UserHandler.GetUserProfile)
 			protectedUsers.GET("/user", h.UserHandler.GetUserByEmail)
-			protectedUsers.GET("/profile", h.UserHandler.GetUser)
+			protectedUsers.GET("/:id", h.UserHandler.GetUser)
 		}
 	}
 

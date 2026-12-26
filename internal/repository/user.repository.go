@@ -91,16 +91,34 @@ func CreatePasswordReset(reset_password *models.PasswordReset) error {
 	return err
 }
 
-func GetPasswordResetByUserID(userID string) (*models.PasswordReset, error) {
-	var reset models.PasswordReset
-	err := config.DB.Where("user_id = ?", userID).First(&reset).Error
-	return &reset, err
-}
-
 func UpdatePasswordReset(reset *models.PasswordReset) error {
 	return config.DB.Save(reset).Error
 }
 
-func DeletePasswordReset(id uint) error {
-	return config.DB.Delete(&models.PasswordReset{}, id).Error
+func UpdateUserPassword(userID uuid.UUID, hashedPassword string) error {
+	return config.DB.
+		Model(&models.User{}).
+		Where("id = ?", userID).
+		Update("password", hashedPassword).Error
+}
+
+func DeletePasswordResetByUserID(userID string) error {
+	return config.DB.
+		Where("user_id = ?", userID).
+		Delete(&models.PasswordReset{}).Error
+}
+
+func GetPasswordResetByUserID(userID string) (*models.PasswordReset, error) {
+	var reset models.PasswordReset
+	err := config.DB.
+		Where("user_id = ?", userID).
+		Order("created_at DESC").
+		First(&reset).Error
+	return &reset, err
+}
+
+func DeletePasswordReset(id uuid.UUID) error {
+	return config.DB.
+		Where("id = ?", id).
+		Delete(&models.PasswordReset{}).Error
 }

@@ -1,7 +1,6 @@
 package handlers
 
 import (
-	"log"
 	"net/http"
 	"strconv"
 	"strings"
@@ -17,12 +16,19 @@ import (
 	"github.com/goutamkumar/golang_restapi_postgresql_test1/internal/utils"
 )
 
+type UserHandler struct{}
+
+func NewUserHandler() *UserHandler {
+	return &UserHandler{}
+}
+
 type RegisterRequest struct {
-	Fullname string `json:"fullname" binding:"required,min=2,max=100"`
-	Username string `json:"username" binding:"required,min=3,max=30"`
-	Gender   string `json:"gender" binding:"required,oneof=male female other"`
-	Email    string `json:"email" binding:"required,email"`
-	Password string `json:"password" binding:"required,min=8"`
+	Fullname string  `json:"fullname" binding:"required,min=2,max=100"`
+	Username string  `json:"username" binding:"required,min=3,max=30"`
+	Gender   string  `json:"gender" binding:"required,oneof=male female other"`
+	Email    string  `json:"email" binding:"required,email"`
+	Phone    *string `json:"phone,omitempty"`
+	Password string  `json:"password" binding:"required,min=8"`
 }
 
 type LoginRequest struct {
@@ -35,7 +41,7 @@ type NewPasswordRequest struct {
 	NewPassword string `json:"new_password" binding:"required,min=8"`
 }
 
-func Register(c *gin.Context) {
+func (h *UserHandler) Register(c *gin.Context) {
 	var req RegisterRequest
 	defaultRoleId := config.DefaultUserRoleID
 
@@ -54,6 +60,7 @@ func Register(c *gin.Context) {
 		Fullname: req.Fullname,
 		Username: strings.ToLower(req.Username),
 		Email:    strings.ToLower(req.Email),
+		Phone:    req.Phone,
 		Gender:   req.Gender,
 		Password: hashedPassword,
 		RoleID:   defaultRoleId,
@@ -73,7 +80,7 @@ func Register(c *gin.Context) {
 	utils.ResponseSuccess(c, http.StatusCreated, "User registered successfully", userResponse)
 }
 
-func Login(c *gin.Context) {
+func (h *UserHandler) Login(c *gin.Context) {
 	var req LoginRequest
 
 	if err := c.ShouldBindJSON(&req); err != nil {
@@ -83,7 +90,6 @@ func Login(c *gin.Context) {
 
 	user, err := repository.GetUserByEmail(strings.ToLower(req.Email))
 	if err != nil {
-		// Generic message to prevent email enumeration attacks
 		utils.ResponseError(c, http.StatusUnauthorized, "Invalid email or password", nil)
 		return
 	}
@@ -117,7 +123,7 @@ func Login(c *gin.Context) {
 	})
 }
 
-func GetAllUsers(c *gin.Context) {
+func (h *UserHandler) GetAllUsers(c *gin.Context) {
 	users, err := repository.GetAllUsers()
 	if err != nil {
 		utils.ResponseError(c, http.StatusInternalServerError, "Failed to fetch users", nil)
@@ -126,7 +132,7 @@ func GetAllUsers(c *gin.Context) {
 	utils.ResponseSuccess(c, http.StatusOK, "Data fetched successfully", users)
 }
 
-func GetUser(c *gin.Context) {
+func (h *UserHandler) GetUser(c *gin.Context) {
 	id := c.Param("id")
 	userID, err := uuid.Parse(id)
 	if err != nil {
@@ -144,7 +150,24 @@ func GetUser(c *gin.Context) {
 	utils.ResponseSuccess(c, http.StatusOK, "Data fetched successfully", userResponse)
 }
 
-func GetUserProfile(c *gin.Context) {
+func (h *UserHandler) GetUserByEmail(c *gin.Context) {
+	email := strings.TrimSpace(c.Query("email"))
+	if email == "" {
+		utils.ResponseError(c, http.StatusBadRequest, "Email query parameter is required", nil)
+		return
+	}
+
+	user, err := repository.GetUserByEmail(strings.ToLower(email))
+	if err != nil {
+		utils.ResponseError(c, http.StatusNotFound, "User not found", nil)
+		return
+	}
+
+	userResponse := utils.ToUserResponse(user)
+	utils.ResponseSuccess(c, http.StatusOK, "Data fetched successfully", userResponse)
+}
+
+func (h *UserHandler) GetUserProfile(c *gin.Context) {
 	val, ok := c.Get("userId")
 	if !ok {
 		utils.ResponseError(c, http.StatusUnauthorized, "Unauthorized session", nil)
@@ -173,7 +196,7 @@ func GetUserProfile(c *gin.Context) {
 	utils.ResponseSuccess(c, http.StatusOK, "Data fetched successfully", userResponse)
 }
 
-func GetFilterAndSearchUsers(c *gin.Context) {
+func (h *UserHandler) GetFilterAndSearchUsers(c *gin.Context) {
 	page, _ := strconv.Atoi(c.DefaultQuery("page", "1"))
 	if page < 1 {
 		page = 1
@@ -207,17 +230,15 @@ func GetFilterAndSearchUsers(c *gin.Context) {
 	})
 }
 
-func SendOtpRequest(c *gin.Context) {
+func (h *UserHandler) SendOtpRequest(c *gin.Context) {
 	var req dto.PasswordResetRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		utils.ResponseError(c, http.StatusBadRequest, "Invalid request body", nil)
 		return
 	}
 
-	// Validate user exists first to prevent leaking OTP metrics or generating useless records
 	user, err := repository.GetUserByEmail(strings.ToLower(req.Email))
 	if err != nil {
-		// Respond success even if user not found to prevent user-enumeration security risks
 		utils.ResponseSuccess(c, http.StatusOK, "If your email is registered, an OTP has been sent.", nil)
 		return
 	}
@@ -228,6 +249,9 @@ func SendOtpRequest(c *gin.Context) {
 		utils.ResponseError(c, http.StatusInternalServerError, "Something went wrong", nil)
 		return
 	}
+
+	// Clear previous OTP sessions for this user to avoid stale rows
+	_ = repository.DeletePasswordResetByUserID(user.ID.String())
 
 	resetPassword := models.PasswordReset{
 		UserID:       user.ID,
@@ -241,13 +265,12 @@ func SendOtpRequest(c *gin.Context) {
 		return
 	}
 
-	// NOTE: In production, integrate with an asynchronous worker or email service provider (e.g., SendGrid, SES).
 	utils.ResponseSuccess(c, http.StatusOK, "OTP sent successfully", gin.H{
-		"otp_debug": randomOtp, // REMOVE in production code
+		"otp_debug": randomOtp, // REMOVE in production
 	})
 }
 
-func VerifyOtpRequest(c *gin.Context) {
+func (h *UserHandler) VerifyOtpRequest(c *gin.Context) {
 	var req dto.VerifyOtpRequestBody
 	if err := c.ShouldBindJSON(&req); err != nil {
 		utils.ResponseError(c, http.StatusBadRequest, "Invalid request body", nil)
@@ -263,6 +286,11 @@ func VerifyOtpRequest(c *gin.Context) {
 	resetRecord, err := repository.GetPasswordResetByUserID(user.ID.String())
 	if err != nil {
 		utils.ResponseError(c, http.StatusBadRequest, "No active OTP request found", nil)
+		return
+	}
+
+	if resetRecord.OTPHash == "" {
+		utils.ResponseError(c, http.StatusBadRequest, "OTP has already been used", nil)
 		return
 	}
 
@@ -284,7 +312,6 @@ func VerifyOtpRequest(c *gin.Context) {
 		return
 	}
 
-	// Generate secure short-lived password reset token
 	resetTokenClaim := utils.JWTClaims{
 		UserID: user.ID.String(),
 		RegisteredClaims: jwt.RegisteredClaims{
@@ -299,7 +326,7 @@ func VerifyOtpRequest(c *gin.Context) {
 		return
 	}
 
-	// Invalidate OTP hash to prevent reuse
+	// Mark OTP as consumed while keeping the row active for the PasswordReset step
 	resetRecord.OTPHash = ""
 	resetRecord.AttemptCount = 0
 	if err := repository.UpdatePasswordReset(resetRecord); err != nil {
@@ -312,7 +339,7 @@ func VerifyOtpRequest(c *gin.Context) {
 	})
 }
 
-func ResendOtpRequest(c *gin.Context) {
+func (h *UserHandler) ResendOtpRequest(c *gin.Context) {
 	var req dto.PasswordResetRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		utils.ResponseError(c, http.StatusBadRequest, "Invalid request body", nil)
@@ -334,17 +361,24 @@ func ResendOtpRequest(c *gin.Context) {
 
 	resetRecord, err := repository.GetPasswordResetByUserID(user.ID.String())
 	if err != nil {
-		// Create if it doesn't exist
-		resetRecord = &models.PasswordReset{UserID: user.ID}
-	}
-
-	resetRecord.OTPHash = otpHash
-	resetRecord.AttemptCount = 0
-	resetRecord.ExpiresAt = time.Now().Add(15 * time.Minute)
-
-	if err := repository.UpsertPasswordReset(resetRecord); err != nil {
-		utils.ResponseError(c, http.StatusInternalServerError, "Failed to resend OTP", nil)
-		return
+		newRecord := &models.PasswordReset{
+			UserID:       user.ID,
+			OTPHash:      otpHash,
+			AttemptCount: 0,
+			ExpiresAt:    time.Now().Add(15 * time.Minute),
+		}
+		if err := repository.CreatePasswordReset(newRecord); err != nil {
+			utils.ResponseError(c, http.StatusInternalServerError, "Failed to resend OTP", nil)
+			return
+		}
+	} else {
+		resetRecord.OTPHash = otpHash
+		resetRecord.AttemptCount = 0
+		resetRecord.ExpiresAt = time.Now().Add(15 * time.Minute)
+		if err := repository.UpdatePasswordReset(resetRecord); err != nil {
+			utils.ResponseError(c, http.StatusInternalServerError, "Failed to resend OTP", nil)
+			return
+		}
 	}
 
 	utils.ResponseSuccess(c, http.StatusOK, "OTP resent successfully", gin.H{
@@ -352,14 +386,13 @@ func ResendOtpRequest(c *gin.Context) {
 	})
 }
 
-func PasswordReset(c *gin.Context) {
+func (h *UserHandler) PasswordReset(c *gin.Context) {
 	var req NewPasswordRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		utils.ResponseError(c, http.StatusBadRequest, "Invalid request body", nil)
 		return
 	}
 
-	// Validate the Password Reset Token
 	claims, err := utils.VerifyPasswordResetToken(req.ResetToken)
 	if err != nil {
 		utils.ResponseError(c, http.StatusBadRequest, "Invalid or expired reset token", nil)
@@ -369,6 +402,12 @@ func PasswordReset(c *gin.Context) {
 	userID, err := uuid.Parse(claims.UserID)
 	if err != nil {
 		utils.ResponseError(c, http.StatusBadRequest, "Invalid token identity payload", nil)
+		return
+	}
+
+	resetRecord, err := repository.GetPasswordResetByUserID(userID.String())
+	if err != nil {
+		utils.ResponseError(c, http.StatusBadRequest, "Reset token has already been used or expired", nil)
 		return
 	}
 
@@ -384,14 +423,12 @@ func PasswordReset(c *gin.Context) {
 		return
 	}
 
-	user.Password = hashedPassword
-	if err := repository.UpdateUser(user); err != nil {
+	if err := repository.UpdateUserPassword(user.ID, hashedPassword); err != nil {
 		utils.ResponseError(c, http.StatusInternalServerError, "Failed to update password", nil)
 		return
 	}
 
-	// Clean up password reset tracking table record
-	_ = repository.DeletePasswordResetByUserID(user.ID.String())
+	_ = repository.DeletePasswordReset(resetRecord.ID)
 
 	utils.ResponseSuccess(c, http.StatusOK, "Password has been reset successfully", nil)
 }

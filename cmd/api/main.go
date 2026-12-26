@@ -24,43 +24,54 @@ func main() {
 		log.Fatal("Database URL (DB_URL) is not set in environment variables")
 	}
 
-	// 2. Initialize Core Infrastructure (Database, Redis, Cloudinary, Razorpay)
+	// 2. Initialize Core Infrastructure
 	db, err := config.Connect(dsn)
 	if err != nil {
 		log.Fatalf("Database connection failed: %v", err)
 	}
 
-	// Run migrations and seed initial roles
 	utils.RunMigrations()
 	config.LoadDefaultRoles()
 
-	// Connect to Redis and Cloudinary
 	redisClient := config.ConnectRedis()
 	config.InitializeCloudinary()
-	// config.InitRazorpay() // Uncomment when Razorpay is active
+	config.InitRazorpay() // Must be initialized before Prepaid Checkout runs
 
-	// 3. Initialize Repositories (Data Access Layer)
-productRepo := repository.NewProductRepository(db)
+	// 3. Initialize Repositories
+	productRepo := repository.NewProductRepository(db)
 	cartRepo := repository.NewCartRepository(db)
 	orderRepo := repository.NewOrderRepository(db)
 	wishlistRepo := repository.NewWishlistRepository(db)
 
-	// 4. Initialize Services (Business Logic Layer)
+	// 4. Initialize Services
 	productService := services.NewProductService(productRepo, redisClient)
 	wishlistService := services.NewWishlistService(wishlistRepo, productRepo)
 
-	// 5. Initialize Handlers (Presentation Layer / Dependency Injection)
-	// Note: Initialize your UserHandler here when you refactor it into a struct.
+	allocator := repository.NewInventoryAllocationService(db)
+	srClient := services.NewShiprocketClient(
+		os.Getenv("SHIPROCKET_EMAIL"),
+		os.Getenv("SHIPROCKET_PASSWORD"),
+	)
+	fulfillmentSvc := services.NewFulfillmentService(db, allocator, srClient)
+
+	// 5. Initialize Handlers
+	userHandler := handlers.NewUserHandler()
 	productHandler := handlers.NewProductHandler(productRepo, productService)
-	cartHandler := handlers.NewCartHandler(cartRepo, productRepo, orderRepo, redisClient)
+	cartHandler := handlers.NewCartHandler(
+		cartRepo,
+		productRepo,
+		orderRepo,
+		redisClient,
+		allocator,      // <-- Pass allocator here
+		fulfillmentSvc, // <-- Pass fulfillmentSvc here
+	)
 	wishlistHandler := handlers.NewWishlistHandler(wishlistRepo, wishlistService)
 
-	// Bundle handlers into the config struct for routing
 	handlerConfig := routes.HandlerConfig{
+		UserHandler:     userHandler, // <-- Prevents nil UserHandler in routes
 		ProductHandler:  productHandler,
 		CartHandler:     cartHandler,
 		WishlistHandler: wishlistHandler,
-		// UserHandler: userHandler, // Add when converted to struct
 	}
 
 	// 6. Setup Gin Router
@@ -68,7 +79,6 @@ productRepo := repository.NewProductRepository(db)
 	router.SetTrustedProxies(nil)
 	router.Use(middleware.CORSMiddleware())
 
-	// Health check route
 	router.GET("/", func(ctx *gin.Context) {
 		fmt.Println("Server health check pinged")
 		ctx.JSON(200, gin.H{
