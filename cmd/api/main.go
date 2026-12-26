@@ -6,57 +6,88 @@ import (
 	"os"
 
 	"github.com/gin-gonic/gin"
+
 	"github.com/goutamkumar/golang_restapi_postgresql_test1/internal/config"
+	"github.com/goutamkumar/golang_restapi_postgresql_test1/internal/handlers"
 	"github.com/goutamkumar/golang_restapi_postgresql_test1/internal/middleware"
+	"github.com/goutamkumar/golang_restapi_postgresql_test1/internal/repository"
 	"github.com/goutamkumar/golang_restapi_postgresql_test1/internal/routes"
+	"github.com/goutamkumar/golang_restapi_postgresql_test1/internal/services"
 	"github.com/goutamkumar/golang_restapi_postgresql_test1/internal/utils"
 )
 
 func main() {
-	// Entry point for the API server
-
-	// Load environment variables
+	// 1. Load Environment Variables
 	env := config.LoadEnv()
-
-	// Load DB URL from environment
 	dsn := env.DatabaseUrl
 	if dsn == "" {
-		log.Fatal("DB_URL is not set", dsn)
+		log.Fatal("Database URL (DB_URL) is not set in environment variables")
 	}
 
-	// Connect to the database
+	// 2. Initialize Core Infrastructure (Database, Redis, Cloudinary, Razorpay)
 	db, err := config.Connect(dsn)
 	if err != nil {
-		log.Fatal("DB connection failed:", err)
+		log.Fatalf("Database connection failed: %v", err)
 	}
-	_ = db // just to show it’s connected
+
+	// Run migrations and seed initial roles
 	utils.RunMigrations()
 	config.LoadDefaultRoles()
-	// Connect to Redis, clodinary
-	config.ConnectRedis()
-	config.InitializeCloudinary()
-	// config.InitRazorpay()
-	var router *gin.Engine = gin.Default()
-	//router := gin.Default()
 
+	// Connect to Redis and Cloudinary
+	redisClient := config.ConnectRedis()
+	config.InitializeCloudinary()
+	// config.InitRazorpay() // Uncomment when Razorpay is active
+
+	// 3. Initialize Repositories (Data Access Layer)
+productRepo := repository.NewProductRepository(db)
+	cartRepo := repository.NewCartRepository(db)
+	orderRepo := repository.NewOrderRepository(db)
+	wishlistRepo := repository.NewWishlistRepository(db)
+
+	// 4. Initialize Services (Business Logic Layer)
+	productService := services.NewProductService(productRepo, redisClient)
+	wishlistService := services.NewWishlistService(wishlistRepo, productRepo)
+
+	// 5. Initialize Handlers (Presentation Layer / Dependency Injection)
+	// Note: Initialize your UserHandler here when you refactor it into a struct.
+	productHandler := handlers.NewProductHandler(productRepo, productService)
+	cartHandler := handlers.NewCartHandler(cartRepo, productRepo, orderRepo, redisClient)
+	wishlistHandler := handlers.NewWishlistHandler(wishlistRepo, wishlistService)
+
+	// Bundle handlers into the config struct for routing
+	handlerConfig := routes.HandlerConfig{
+		ProductHandler:  productHandler,
+		CartHandler:     cartHandler,
+		WishlistHandler: wishlistHandler,
+		// UserHandler: userHandler, // Add when converted to struct
+	}
+
+	// 6. Setup Gin Router
+	router := gin.Default()
 	router.SetTrustedProxies(nil)
 	router.Use(middleware.CORSMiddleware())
+
+	// Health check route
 	router.GET("/", func(ctx *gin.Context) {
-		fmt.Println("go working")
+		fmt.Println("Server health check pinged")
 		ctx.JSON(200, gin.H{
-			"message": "go working",
+			"message": "API is up and running successfully",
 			"status":  "success",
 		})
 	})
 
-	// Call SetRoutes to register all API routes
-	routes.SetRoutes(router)
+	// 7. Register All API Routes
+	routes.SetRoutes(router, handlerConfig)
 
-	// Start server
+	// 8. Start HTTP Server
 	port := os.Getenv("PORT")
 	if port == "" {
-		port = "8080" // default
+		port = "8080"
 	}
-	router.Run(":" + port)
 
+	log.Printf("Server starting on port %s...", port)
+	if err := router.Run(":" + port); err != nil {
+		log.Fatalf("Failed to start server: %v", err)
+	}
 }

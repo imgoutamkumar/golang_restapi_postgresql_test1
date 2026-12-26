@@ -2,8 +2,8 @@ package handlers
 
 import (
 	"context"
-	"fmt"
 	"log"
+	"mime/multipart"
 	"net/http"
 
 	"github.com/gin-gonic/gin"
@@ -16,204 +16,209 @@ import (
 	"github.com/goutamkumar/golang_restapi_postgresql_test1/internal/utils"
 )
 
-// use goroutines and channels to handle multiple tasks concurrently
-// Scenario: "Load Product Page"
-// When a user views an iPhone page, you need:
-// Product Details (Name, Price).
-// Reviews (4.5 Stars).
-// "People also bought" recommendations.
-// Estimated Delivery Date.
-
-func GetAllProducts(c *gin.Context) {
-	page := c.DefaultQuery("page", "1")
-	limit := c.DefaultQuery("limit", "12")
-	search := c.Query("searchTerm")
-	brand := c.Query("brand") // Nike,Puma
-	minPrice := c.Query("minPrice")
-	maxPrice := c.Query("maxPrice")
-	discount := c.Query("discount")
-	userIdStr, _ := c.Get("userId")
-	var userId *uuid.UUID
-	if userIdStr != nil {
-		parsedUserId, err := uuid.Parse(userIdStr.(string))
-		if err == nil {
-			userId = &parsedUserId
-		}
-	}
-	products, total, err := repository.GetAllProducts(userId, page, limit, search, brand, minPrice, maxPrice, discount)
-	if err != nil {
-		utils.ResponseError(c, http.StatusInternalServerError, "Something went wrong", nil)
-		return
-	}
-
-	c.JSON(http.StatusOK, gin.H{"data": products, "message": "Data Fetched successfully", "status": true, "total": total})
+// ProductHandler holds the repository interface for dependency injection.
+type ProductHandler struct {
+	repo    repository.ProductRepository
+	service services.ProductService
 }
 
-func GetAllProductsForAdmin(c *gin.Context) {
-	page := c.DefaultQuery("page", "1")
-	limit := c.DefaultQuery("limit", "12")
-	search := c.Query("searchTerm")
-	brand := c.Query("brand") // Nike,Puma
-	minPrice := c.Query("minPrice")
-	maxPrice := c.Query("maxPrice")
-	discount := c.Query("discount")
-	userIdStr, _ := c.Get("userId")
-	var userId *uuid.UUID
-	if userIdStr != nil {
-		parsedUserId, err := uuid.Parse(userIdStr.(string))
-		if err == nil {
-			userId = &parsedUserId
-		}
+// NewProductHandler initializes a new ProductHandler.
+func NewProductHandler(repo repository.ProductRepository, service services.ProductService) *ProductHandler {
+	return &ProductHandler{
+		repo:    repo,
+		service: service,
 	}
-	products, total, err := repository.GetAllProductsForAdmin(userId, page, limit, search, brand, minPrice, maxPrice, discount)
-	if err != nil {
-		utils.ResponseError(c, http.StatusInternalServerError, "Something went wrong", nil)
-		return
-	}
-
-	c.JSON(http.StatusOK, gin.H{"data": products, "message": "Data Fetched successfully", "status": true, "total": total})
 }
 
-func GetProductById(c *gin.Context) {
-	id := c.Param("id")
-	productID, err := uuid.Parse(id)
-	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": err})
-		return
+// ==========================================
+// Helper Functions
+// ==========================================
+
+// getUserIDFromContext extracts and parses the UUID from the Gin context safely.
+func getUserIDFromContext(c *gin.Context) (*uuid.UUID, error) {
+	userIdStr, exists := c.Get("userId")
+	if !exists || userIdStr == nil {
+		return nil, nil // Unauthenticated user (if allowed)
 	}
 
-	// product, err := repository.GetProductByUUID(productID)
-	product, err := GetProductWithCache(productID)
-
-	if err != nil {
-		utils.ResponseError(c, http.StatusInternalServerError, "Something went wrong", err)
-		return
-	}
-
-	// response := utils.MapProductToResponse(product)
-
-	c.JSON(200, gin.H{
-		"status":  "success",
-		"message": "Product fetched successfully",
-		"data":    product,
-	})
-}
-
-func CreateNewProduct(c *gin.Context) {
-	var req dto.CreateProductRequest
-	val, ok := c.Get("userId")
-	if !ok {
-		utils.ResponseError(c, http.StatusUnauthorized, "Unauthorized", nil)
-		return
-	}
-
-	userId, err := uuid.Parse(val.(string))
-	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"invalid userid": err})
-		return
-	}
-	fmt.Printf("User ID from context: %s\n", userId.String())
-
-	if err := c.ShouldBind(&req); err != nil {
-		utils.ResponseError(c, http.StatusBadRequest, "Invalid form data", err.Error())
-		return
-	}
-	// brandUUID, _ := uuid.Parse(req.BrandID)
-
-	// if err := config.Validate.Struct(req); err != nil {
-	// 	log.Printf("%+v\n", err)
-	// 	utils.ResponseError(c, http.StatusBadRequest, "Validation failed", err)
-	// 	return
-	// }
-
-	// if err := helper.PriceValidate(&req, 0); err != nil {
-	// 	utils.ResponseError(c, http.StatusBadRequest, "Price validation failed", err)
-	// 	return
-	// }
-	_, err = services.CreateProductService(c, &req, userId)
-
-	if err != nil {
-		utils.ResponseError(c, http.StatusInternalServerError, "Failed to create product", err.Error())
-		return
-	}
-	// response := utils.MapProductToResponse(createdProduct)
-
-	c.JSON(201, gin.H{
-		"status":  "success",
-		"message": "Product created successfully",
-		"data":    nil,
-	})
-}
-
-func UpdateProduct(c *gin.Context) {
-	var ctx = context.Background()
-	var product models.Product
-	val, ok := c.Get("userId")
-	if !ok {
-		utils.ResponseError(c, http.StatusUnauthorized, "Unauthorized", nil)
-		return
-	}
-
-	userId, err := uuid.Parse(val.(string))
-	id := c.Param("id")
-	productID, err := uuid.Parse(id)
-	if err != nil {
-		utils.ResponseError(c, http.StatusBadRequest, "Invalid Id", err)
-		return
-	}
-	if err := c.ShouldBindJSON(&product); err != nil {
-		utils.ResponseError(c, http.StatusBadRequest, "Invalid request body", err)
-		return
-	}
-
-	existingProduct, err := repository.GetProductByUUID(productID)
-
-	if err != nil {
-		utils.ResponseError(c, http.StatusInternalServerError, "Something went wrong", err)
-		return
-	}
-	if userId.String() != existingProduct.CreatedBy {
-		utils.ResponseError(c, http.StatusInternalServerError, "Not Authorized", err)
-		return
-	}
-
-	if err := repository.UpdateProduct(&product); err != nil {
-		utils.ResponseError(c, http.StatusInternalServerError, "Update failed", err)
-		return
-	}
-	// 2. Invalidate Cache (Delete the specific key)
-	cacheKey := fmt.Sprintf("product:details:%s", product.ID.String())
-	if err := config.RDB.Del(ctx, cacheKey).Err(); err != nil {
-		fmt.Println("Failed to clear cache:", err)
-	}
-	utils.ResponseSuccess(c, http.StatusOK, "product updated successfully", product)
-}
-
-func DeleteProduct(c *gin.Context) {
-
-}
-
-func GetProductWithCache(productID uuid.UUID) (*dto.ProductResponse, error) {
-	// ctx := context.Background()
-	// cacheKey := fmt.Sprintf("product:details:%s", productID.String())
-
-	// val, err := config.RDB.Get(ctx, cacheKey).Result()
-	// if err == nil {
-	// 	var product dto.ProductResponse
-	// 	if jsonErr := json.Unmarshal([]byte(val), &product); jsonErr == nil {
-	// 		return &product, nil
-	// 	}
-	// }
-
-	// if err != nil {
-	// 	fmt.Println("Redis error:", err)
-	// }
-
-	product, err := repository.GetProductByUUID(productID)
+	parsedUserId, err := uuid.Parse(userIdStr.(string))
 	if err != nil {
 		return nil, err
 	}
-	// images, err := services.GetProductImages(product.ID)
+	return &parsedUserId, nil
+}
+
+// ==========================================
+// Product Handlers
+// ==========================================
+
+func (h *ProductHandler) GetAllProducts(c *gin.Context) {
+	userId, err := getUserIDFromContext(c)
+	if err != nil {
+		utils.ResponseError(c, http.StatusBadRequest, "Invalid user ID format in token", err.Error())
+		return
+	}
+
+	filters := repository.ProductQueryFilter{
+		Page:     c.DefaultQuery("page", "1"),
+		Limit:    c.DefaultQuery("limit", "12"),
+		Search:   c.Query("searchTerm"),
+		Brand:    c.Query("brand"),
+		MinPrice: c.Query("minPrice"),
+		MaxPrice: c.Query("maxPrice"),
+		Discount: c.Query("discount"),
+	}
+
+	products, total, err := h.repo.GetAllProducts(c.Request.Context(), userId, filters)
+	if err != nil {
+		log.Printf("Error fetching products: %v", err)
+		utils.ResponseError(c, http.StatusInternalServerError, "Failed to fetch products", nil)
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"status":  true,
+		"message": "Data fetched successfully",
+		"data":    products,
+		"total":   total,
+	})
+}
+
+func (h *ProductHandler) GetAllProductsForAdmin(c *gin.Context) {
+	userId, err := getUserIDFromContext(c)
+	if err != nil {
+		utils.ResponseError(c, http.StatusUnauthorized, "Invalid or missing user ID", err.Error())
+		return
+	}
+
+	filters := repository.ProductQueryFilter{
+		Page:     c.DefaultQuery("page", "1"),
+		Limit:    c.DefaultQuery("limit", "12"),
+		Search:   c.Query("searchTerm"),
+		Brand:    c.Query("brand"),
+		MinPrice: c.Query("minPrice"),
+		MaxPrice: c.Query("maxPrice"),
+		Discount: c.Query("discount"),
+	}
+
+	products, total, err := h.repo.GetAllProductsForAdmin(c.Request.Context(), userId, filters)
+	if err != nil {
+		log.Printf("Error fetching products for admin: %v", err)
+		utils.ResponseError(c, http.StatusInternalServerError, "Failed to fetch products", nil)
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"status":  true,
+		"message": "Data fetched successfully",
+		"data":    products,
+		"total":   total,
+	})
+}
+
+func (h *ProductHandler) GetProductById(c *gin.Context) {
+	productID, err := uuid.Parse(c.Param("id"))
+	if err != nil {
+		utils.ResponseError(c, http.StatusBadRequest, "Invalid product ID format", err.Error())
+		return
+	}
+
+	product, err := h.GetProductWithCache(c.Request.Context(), productID)
+	if err != nil {
+		log.Printf("Error fetching product ID %s: %v", productID, err)
+		utils.ResponseError(c, http.StatusInternalServerError, "Failed to fetch product", err.Error())
+		return
+	}
+
+	utils.ResponseSuccess(c, http.StatusOK, "Product fetched successfully", product)
+}
+
+func (h *ProductHandler) CreateNewProduct(c *gin.Context) {
+	userId, err := getUserIDFromContext(c)
+	if err != nil || userId == nil {
+		utils.ResponseError(c, http.StatusUnauthorized, "Unauthorized", nil)
+		return
+	}
+
+	var req dto.CreateProductRequest
+	// Use ShouldBind to support form-data (since you are uploading files)
+	if err := c.ShouldBind(&req); err != nil {
+		utils.ResponseError(c, http.StatusBadRequest, "Invalid request payload", err.Error())
+		return
+	}
+
+	// TODO: Extract files from the multipart form here.
+	// For example, looping through c.MultipartForm().File to populate this map:
+	variantFiles := make(map[int][]*multipart.FileHeader)
+
+	// 🚨 Replace the old `services.CreateProductService(...)` with this:
+	_, err = h.service.CreateProduct(c.Request.Context(), &req, *userId, variantFiles)
+
+	if err != nil {
+		log.Printf("Error creating product: %v", err)
+		utils.ResponseError(c, http.StatusInternalServerError, "Failed to create product", err.Error())
+		return
+	}
+
+	utils.ResponseSuccess(c, http.StatusCreated, "Product created successfully", nil)
+}
+
+func (h *ProductHandler) UpdateProduct(c *gin.Context) {
+	userId, err := getUserIDFromContext(c)
+	if err != nil || userId == nil {
+		utils.ResponseError(c, http.StatusUnauthorized, "Unauthorized", nil)
+		return
+	}
+
+	productID, err := uuid.Parse(c.Param("id"))
+	if err != nil {
+		utils.ResponseError(c, http.StatusBadRequest, "Invalid product ID", err.Error())
+		return
+	}
+
+	var product models.Product
+	if err := c.ShouldBindJSON(&product); err != nil {
+		utils.ResponseError(c, http.StatusBadRequest, "Invalid request body", err.Error())
+		return
+	}
+
+	ctx := c.Request.Context()
+	existingProduct, err := h.repo.GetProductByUUID(ctx, productID)
+	if err != nil {
+		utils.ResponseError(c, http.StatusNotFound, "Product not found", err.Error())
+		return
+	}
+
+	if userId.String() != existingProduct.CreatedBy {
+		utils.ResponseError(c, http.StatusForbidden, "Not authorized to update this product", nil)
+		return
+	}
+
+	if err := h.repo.UpdateProduct(ctx, &product); err != nil {
+		log.Printf("Error updating product ID %s: %v", productID, err)
+		utils.ResponseError(c, http.StatusInternalServerError, "Update failed", err.Error())
+		return
+	}
+
+	// Invalidate Cache
+	cacheKey := "product:details:" + product.ID.String()
+	if err := config.RDB.Del(ctx, cacheKey).Err(); err != nil {
+		log.Printf("Failed to clear cache for key %s: %v", cacheKey, err)
+	}
+
+	utils.ResponseSuccess(c, http.StatusOK, "Product updated successfully", product)
+}
+
+func (h *ProductHandler) DeleteProduct(c *gin.Context) {
+	c.AbortWithStatusJSON(http.StatusNotImplemented, gin.H{"message": "Not implemented yet"})
+}
+
+// GetProductWithCache is now a method of ProductHandler to access the repository.
+func (h *ProductHandler) GetProductWithCache(ctx context.Context, productID uuid.UUID) (*dto.ProductResponse, error) {
+	product, err := h.repo.GetProductByUUID(ctx, productID)
+	if err != nil {
+		return nil, err
+	}
 
 	response := dto.ProductResponse{
 		ID:        product.ID,
@@ -230,208 +235,220 @@ func GetProductWithCache(productID uuid.UUID) (*dto.ProductResponse, error) {
 		AttrGroupMap: product.AttrGroupMap,
 	}
 
-	// here use goroutine to set cache asynchronouslys
-
-	// go func() {
-	// 	data, _ := json.Marshal(response)
-	// 	config.RDB.Set(ctx, cacheKey, data, 1*time.Hour)
-	// }()
-
 	return &response, nil
 }
 
-func ProductImagesReorder(c *gin.Context) {
+func (h *ProductHandler) ProductImagesReorder(c *gin.Context) {
 	var req dto.ReorderProductImagesRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		utils.ResponseError(c, http.StatusBadRequest, "Invalid request payload", err.Error())
 		return
 	}
 
-	err := repository.ReorderProductImages(req)
-	if err != nil {
-		utils.ResponseSuccess(c, http.StatusInternalServerError, "product images failed to reorder", nil)
+	if err := h.repo.ReorderProductImages(c.Request.Context(), req); err != nil {
+		log.Printf("Error reordering images: %v", err)
+		utils.ResponseError(c, http.StatusInternalServerError, "Failed to reorder product images", err.Error())
 		return
 	}
-	utils.ResponseSuccess(c, http.StatusOK, "product images reorder successfully", nil)
+
+	utils.ResponseSuccess(c, http.StatusOK, "Product images reordered successfully", nil)
 }
 
-func GetFilters(c *gin.Context) {
-	brands, err := repository.GetBrands()
+// ==========================================
+// Catalog Handlers (Brands, Categories, Attributes)
+// ==========================================
+
+func (h *ProductHandler) GetFilters(c *gin.Context) {
+	brands, err := h.repo.GetBrands(c.Request.Context())
 	if err != nil {
-		utils.ResponseError(c, http.StatusInternalServerError, "Failed to fetch brands", nil)
+		log.Printf("Error fetching brands for filters: %v", err)
+		utils.ResponseError(c, http.StatusInternalServerError, "Failed to fetch filters", nil)
 		return
 	}
+
 	responses := make([]dto.BrandResponse, 0, len(brands))
 	for _, brand := range brands {
 		responses = append(responses, dto.BrandResponse{
 			ID:   brand.ID.String(),
 			Name: brand.Name,
 		})
-
 	}
+
 	finalResponses := dto.FiltersResponse{
 		Brands: responses,
 	}
-	c.JSON(http.StatusOK, gin.H{
-		"status":  "Success",
-		"message": "data fetched in successfully",
-		"data":    finalResponses,
-	})
+
+	utils.ResponseSuccess(c, http.StatusOK, "Filters fetched successfully", finalResponses)
 }
 
-func CreateNewBrand(c *gin.Context) {
+func (h *ProductHandler) CreateNewBrand(c *gin.Context) {
 	var req dto.CreateBrandRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
-		utils.ResponseError(c, http.StatusBadRequest, "Invalid request body", err)
+		utils.ResponseError(c, http.StatusBadRequest, "Invalid request payload", err.Error())
 		return
 	}
-	err := repository.CreateBrand(req.Name)
+
+	if err := h.repo.CreateBrand(c.Request.Context(), req.Name); err != nil {
+		log.Printf("Error creating brand: %v", err)
+		utils.ResponseError(c, http.StatusInternalServerError, "Failed to create brand", err.Error())
+		return
+	}
+
+	utils.ResponseSuccess(c, http.StatusCreated, "Brand created successfully", nil)
+}
+
+func (h *ProductHandler) GetAllBrands(c *gin.Context) {
+	brands, err := h.repo.GetBrands(c.Request.Context())
 	if err != nil {
-		utils.ResponseError(c, http.StatusInternalServerError, "Failed to create brand", nil)
-		return
-	}
-	// response := dto.BrandResponse{
-	// 	ID:   createdBrand.ID.String(),
-	// 	Name: createdBrand.Name,
-	// }
-	utils.ResponseSuccess(c, http.StatusOK, "brand created successfully", nil)
-}
-
-func CreateNewAttribute(c *gin.Context) {
-	var req dto.CreateAttributeRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
-		utils.ResponseError(c, http.StatusBadRequest, "Invalid request body", err)
-		return
-	}
-	err := repository.CreateAttribute(req.Name)
-	if err != nil {
-		utils.ResponseError(c, http.StatusInternalServerError, "Failed to create attribute", nil)
-		return
-	}
-	utils.ResponseSuccess(c, http.StatusOK, "attribute created successfully", nil)
-}
-
-func CreateNewAttributeValue(c *gin.Context) {
-	attributeId := c.Param("attributeId") // returns string
-	id, err := uuid.Parse(attributeId)
-	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": err})
-		return
-	}
-	var req dto.CreateAttributeValueRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
-		utils.ResponseError(c, http.StatusBadRequest, "Invalid request body", err)
-		return
-	}
-
-	err = repository.CreateAttributeValue(req, id)
-	if err != nil {
-		utils.ResponseError(c, http.StatusInternalServerError, "Failed to create attribute value", nil)
-		return
-	}
-	utils.ResponseSuccess(c, http.StatusCreated, "attribute value created successfully", nil)
-}
-
-func GetAllAttributes(c *gin.Context) {
-	attributes, err := repository.GetAttributeTypes()
-	if err != nil {
-		utils.ResponseError(c, http.StatusInternalServerError, "Failed to fetch attributes list", err.Error())
-	}
-	utils.ResponseSuccess(c, http.StatusOK, "Data fetched successfully", attributes)
-}
-
-func GetAllAttributeValues(c *gin.Context) {
-
-}
-
-func GetAttributeValuesByAttributeId(c *gin.Context) {
-	id := c.Param("attributeId") // returns string
-	attributeId, err := uuid.Parse(id)
-	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": err})
-		return
-	}
-	attributeValues, err := repository.GetAttributeValuesByAttributeID(attributeId)
-	if err != nil {
-		utils.ResponseError(c, http.StatusInternalServerError, "Failed to fetch attributes list", err.Error())
-		return
-	}
-	utils.ResponseSuccess(c, http.StatusOK, "Data fetched successfully", attributeValues)
-}
-
-func GetAttributeValueById(c *gin.Context) {
-
-}
-
-func GetAttributeById(c *gin.Context) {
-
-}
-
-func GetNewArrivals(c *gin.Context) {
-
-}
-
-func GetBestSellers(c *gin.Context) {
-
-}
-
-func GetProductsByCategory(c *gin.Context) {
-
-}
-
-func CreateNewCategory(c *gin.Context) {
-	var req dto.CreateCategoryRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
-		utils.ResponseError(c, http.StatusBadRequest, "Invalid request body", err)
-		return
-	}
-	if err := config.Validate.Struct(req); err != nil {
-		log.Printf("%+v\n", err)
-		utils.ResponseError(c, http.StatusBadRequest, "Validation failed", err)
-		return
-	}
-	if err := repository.CreateCategory(req); err != nil {
-		utils.ResponseError(c, http.StatusInternalServerError, "Failed to create category", nil)
-		return
-	}
-	utils.ResponseSuccess(c, http.StatusCreated, "category created successfully", nil)
-}
-
-func GetAllCategories(c *gin.Context) {
-	categories, err := repository.GetAllCategories()
-	if err != nil {
-		utils.ResponseError(c, http.StatusInternalServerError, "Failed to fetch categories", nil)
-		return
-	}
-	utils.ResponseSuccess(c, http.StatusOK, "categories fetched successfully", categories)
-}
-
-func GetCategoryById(c *gin.Context) {
-
-}
-
-func UpdateCategory(c *gin.Context) {
-
-}
-
-func DeleteCategory(c *gin.Context) {
-
-}
-
-func GetAllBrands(c *gin.Context) {
-	brands, err := repository.GetBrands()
-	if err != nil {
+		log.Printf("Error fetching brands: %v", err)
 		utils.ResponseError(c, http.StatusInternalServerError, "Failed to fetch brands", nil)
 		return
 	}
-	fmt.Println("Fetched brands:", brands)
+
 	responses := make([]dto.BrandResponse, 0, len(brands))
 	for _, brand := range brands {
 		responses = append(responses, dto.BrandResponse{
 			ID:   brand.ID.String(),
 			Name: brand.Name,
 		})
-
 	}
-	utils.ResponseSuccess(c, http.StatusOK, "brands fetched successfully", brands)
+
+	utils.ResponseSuccess(c, http.StatusOK, "Brands fetched successfully", responses)
+}
+
+func (h *ProductHandler) CreateNewAttribute(c *gin.Context) {
+	var req dto.CreateAttributeRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		utils.ResponseError(c, http.StatusBadRequest, "Invalid request payload", err.Error())
+		return
+	}
+
+	if err := h.repo.CreateAttribute(c.Request.Context(), req.Name); err != nil {
+		log.Printf("Error creating attribute: %v", err)
+		utils.ResponseError(c, http.StatusInternalServerError, "Failed to create attribute", err.Error())
+		return
+	}
+
+	utils.ResponseSuccess(c, http.StatusCreated, "Attribute created successfully", nil)
+}
+
+func (h *ProductHandler) GetAllAttributes(c *gin.Context) {
+	attributes, err := h.repo.GetAttributeTypes(c.Request.Context())
+	if err != nil {
+		log.Printf("Error fetching attributes: %v", err)
+		utils.ResponseError(c, http.StatusInternalServerError, "Failed to fetch attributes", err.Error())
+		return
+	}
+
+	utils.ResponseSuccess(c, http.StatusOK, "Attributes fetched successfully", attributes)
+}
+
+func (h *ProductHandler) CreateNewAttributeValue(c *gin.Context) {
+	attributeId, err := uuid.Parse(c.Param("attributeId"))
+	if err != nil {
+		utils.ResponseError(c, http.StatusBadRequest, "Invalid attribute ID format", err.Error())
+		return
+	}
+
+	var req dto.CreateAttributeValueRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		utils.ResponseError(c, http.StatusBadRequest, "Invalid request payload", err.Error())
+		return
+	}
+
+	if err := h.repo.CreateAttributeValue(c.Request.Context(), req, attributeId); err != nil {
+		log.Printf("Error creating attribute value: %v", err)
+		utils.ResponseError(c, http.StatusInternalServerError, "Failed to create attribute value", err.Error())
+		return
+	}
+
+	utils.ResponseSuccess(c, http.StatusCreated, "Attribute value created successfully", nil)
+}
+
+func (h *ProductHandler) GetAttributeValuesByAttributeId(c *gin.Context) {
+	attributeId, err := uuid.Parse(c.Param("attributeId"))
+	if err != nil {
+		utils.ResponseError(c, http.StatusBadRequest, "Invalid attribute ID format", err.Error())
+		return
+	}
+
+	attributeValues, err := h.repo.GetAttributeValuesByAttributeID(c.Request.Context(), attributeId)
+	if err != nil {
+		log.Printf("Error fetching attribute values for ID %s: %v", attributeId, err)
+		utils.ResponseError(c, http.StatusInternalServerError, "Failed to fetch attribute values", err.Error())
+		return
+	}
+
+	utils.ResponseSuccess(c, http.StatusOK, "Data fetched successfully", attributeValues)
+}
+
+func (h *ProductHandler) CreateNewCategory(c *gin.Context) {
+	var req dto.CreateCategoryRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		utils.ResponseError(c, http.StatusBadRequest, "Invalid request payload", err.Error())
+		return
+	}
+
+	if err := config.Validate.Struct(req); err != nil {
+		utils.ResponseError(c, http.StatusBadRequest, "Validation failed", err.Error())
+		return
+	}
+
+	if err := h.repo.CreateCategory(c.Request.Context(), req); err != nil {
+		log.Printf("Error creating category: %v", err)
+		utils.ResponseError(c, http.StatusInternalServerError, "Failed to create category", err.Error())
+		return
+	}
+
+	utils.ResponseSuccess(c, http.StatusCreated, "Category created successfully", nil)
+}
+
+func (h *ProductHandler) GetAllCategories(c *gin.Context) {
+	categories, err := h.repo.GetAllCategories(c.Request.Context())
+	if err != nil {
+		log.Printf("Error fetching categories: %v", err)
+		utils.ResponseError(c, http.StatusInternalServerError, "Failed to fetch categories", err.Error())
+		return
+	}
+	utils.ResponseSuccess(c, http.StatusOK, "Categories fetched successfully", categories)
+}
+
+// ==========================================
+// Unimplemented Handlers (Placeholders)
+// ==========================================
+
+func (h *ProductHandler) GetAllAttributeValues(c *gin.Context) {
+	c.AbortWithStatusJSON(http.StatusNotImplemented, gin.H{"message": "Not implemented yet"})
+}
+
+func (h *ProductHandler) GetAttributeValueById(c *gin.Context) {
+	c.AbortWithStatusJSON(http.StatusNotImplemented, gin.H{"message": "Not implemented yet"})
+}
+
+func (h *ProductHandler) GetAttributeById(c *gin.Context) {
+	c.AbortWithStatusJSON(http.StatusNotImplemented, gin.H{"message": "Not implemented yet"})
+}
+
+func (h *ProductHandler) GetNewArrivals(c *gin.Context) {
+	c.AbortWithStatusJSON(http.StatusNotImplemented, gin.H{"message": "Not implemented yet"})
+}
+
+func (h *ProductHandler) GetBestSellers(c *gin.Context) {
+	c.AbortWithStatusJSON(http.StatusNotImplemented, gin.H{"message": "Not implemented yet"})
+}
+
+func (h *ProductHandler) GetProductsByCategory(c *gin.Context) {
+	c.AbortWithStatusJSON(http.StatusNotImplemented, gin.H{"message": "Not implemented yet"})
+}
+
+func (h *ProductHandler) GetCategoryById(c *gin.Context) {
+	c.AbortWithStatusJSON(http.StatusNotImplemented, gin.H{"message": "Not implemented yet"})
+}
+
+func (h *ProductHandler) UpdateCategory(c *gin.Context) {
+	c.AbortWithStatusJSON(http.StatusNotImplemented, gin.H{"message": "Not implemented yet"})
+}
+
+func (h *ProductHandler) DeleteCategory(c *gin.Context) {
+	c.AbortWithStatusJSON(http.StatusNotImplemented, gin.H{"message": "Not implemented yet"})
 }

@@ -1,22 +1,40 @@
 package handlers
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
-	"github.com/goutamkumar/golang_restapi_postgresql_test1/internal/config"
+	"github.com/redis/go-redis/v9"
+	"gorm.io/gorm"
+
 	"github.com/goutamkumar/golang_restapi_postgresql_test1/internal/models"
 	"github.com/goutamkumar/golang_restapi_postgresql_test1/internal/repository"
 	"github.com/goutamkumar/golang_restapi_postgresql_test1/internal/utils"
-	"github.com/redis/go-redis/v9"
-	"gorm.io/gorm"
 )
+
+// CartHandler holds the dependencies for cart operations.
+type CartHandler struct {
+	cartRepo    repository.CartRepository
+	productRepo repository.ProductRepository
+	orderRepo   repository.OrderRepository
+	redisClient *redis.Client
+}
+
+// NewCartHandler initializes a new CartHandler.
+func NewCartHandler(cartRepo repository.CartRepository, productRepo repository.ProductRepository, orderRepo repository.OrderRepository, redisClient *redis.Client) *CartHandler {
+	return &CartHandler{
+		cartRepo:    cartRepo,
+		productRepo: productRepo,
+		orderRepo:   orderRepo,
+		redisClient: redisClient,
+	}
+}
 
 type AddCartItemRequest struct {
 	ProductID uuid.UUID `json:"product_id" binding:"required"`
@@ -24,230 +42,253 @@ type AddCartItemRequest struct {
 	Quantity  int       `json:"quantity" binding:"required,min=1"`
 }
 
-func CreateCart(c *gin.Context) {
-	val, ok := c.Get("userId")
-	if !ok {
+// ==========================================
+// Cart Handlers
+// ==========================================
+
+func (h *CartHandler) CreateCart(c *gin.Context) {
+	userID, err := getUserIDFromContext(c)
+	if err != nil || userID == nil {
 		utils.ResponseError(c, http.StatusUnauthorized, "Unauthorized", nil)
 		return
 	}
 
-	userId, err := uuid.Parse(val.(string))
-	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"invalid userid": err})
-		return
-	}
-	cart, err := repository.GetCartByUserId(userId)
+	ctx := c.Request.Context()
+	cart, err := h.cartRepo.GetCartByUserID(ctx, *userID)
 
-	// cart already exists
+	// Cart already exists
 	if err == nil && cart != nil {
 		utils.ResponseSuccess(c, http.StatusOK, "Cart already exists", cart)
 		return
 	}
 
-	// real DB error (not record not found)
+	// Real DB error (not 'record not found')
 	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+		log.Printf("Error fetching cart for user %s: %v", userID, err)
 		utils.ResponseError(c, http.StatusInternalServerError, "Failed to fetch cart", nil)
 		return
 	}
 
-	// create cart
-	err = repository.CreateCart(userId)
-	if err != nil {
+	// Create cart
+	if err := h.cartRepo.CreateCart(ctx, *userID); err != nil {
+		log.Printf("Error creating cart for user %s: %v", userID, err)
 		utils.ResponseError(c, http.StatusInternalServerError, "Failed to create cart", nil)
 		return
 	}
-	utils.ResponseSuccess(c, http.StatusCreated, "Cart created", nil)
 
+	utils.ResponseSuccess(c, http.StatusCreated, "Cart created successfully", nil)
 }
 
-func AddOrUpdateCartItem(c *gin.Context) {
-	var ctx = context.Background()
-	var req AddCartItemRequest
-
-	if err := c.ShouldBindJSON(&req); err != nil {
-		utils.ResponseError(c, http.StatusBadRequest, "Invalid request body", err)
-		return
-	}
-
-	val, ok := c.Get("userId")
-	if !ok {
+func (h *CartHandler) AddOrUpdateCartItem(c *gin.Context) {
+	userID, err := getUserIDFromContext(c)
+	if err != nil || userID == nil {
 		utils.ResponseError(c, http.StatusUnauthorized, "Unauthorized", nil)
 		return
 	}
 
-	userId, err := uuid.Parse(val.(string))
-	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": err})
+	var req AddCartItemRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		utils.ResponseError(c, http.StatusBadRequest, "Invalid request body", err.Error())
 		return
 	}
-	cart, err := repository.GetCartByUserId(userId)
+
+	ctx := c.Request.Context()
+
+	// 1. Get or Create Cart
+	cart, err := h.cartRepo.GetCartByUserID(ctx, *userID)
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			err = repository.CreateCart(userId)
-			if err != nil {
-				utils.ResponseError(c, http.StatusInternalServerError, "Failed to create cart", err)
+			if createErr := h.cartRepo.CreateCart(ctx, *userID); createErr != nil {
+				log.Printf("Error creating cart for user %s: %v", userID, createErr)
+				utils.ResponseError(c, http.StatusInternalServerError, "Failed to create cart", nil)
 				return
 			}
-			// fetch newly created cart
-			cart, err = repository.GetCartByUserId(userId)
+			// Fetch the newly created cart
+			cart, err = h.cartRepo.GetCartByUserID(ctx, *userID)
 			if err != nil {
-				utils.ResponseError(c, http.StatusInternalServerError, "Failed to fetch cart", err)
+				utils.ResponseError(c, http.StatusInternalServerError, "Failed to retrieve newly created cart", nil)
 				return
 			}
 		} else {
-			// real internal error
+			log.Printf("Error fetching cart: %v", err)
 			utils.ResponseError(c, http.StatusInternalServerError, "Internal server error", nil)
 			return
 		}
-
 	}
-	productVariant, err := repository.GetVariantById(req.ProductID.String(), req.VariantID.String())
+
+	// 2. Validate Variant & Stock
+	productVariant, err := h.productRepo.GetVariantByVariantID(ctx, req.VariantID)
 	if err != nil {
-		utils.ResponseError(c, http.StatusBadRequest, "Product does not exist", nil)
+		utils.ResponseError(c, http.StatusBadRequest, "Product variant does not exist", nil)
 		return
 	}
-	cartItem, err := repository.GetCartItem(cart.ID, req.VariantID)
+
+	// 3. Upsert Cart Item
+	cartItem, err := h.cartRepo.GetCartItem(ctx, cart.ID, req.VariantID)
 	currentQtyInCart := 0
 
 	if err == nil {
-		// Update quantity
+		// Item exists -> Update quantity
 		currentQtyInCart = cartItem.Quantity
-		cartItem.Quantity += req.Quantity
-		if productVariant.Stock < (req.Quantity + currentQtyInCart) {
+		newQty := currentQtyInCart + req.Quantity
+
+		if int(productVariant.Stock) < newQty {
 			utils.ResponseError(c, http.StatusBadRequest, "Product out of stock", nil)
 			return
 		}
-		if err := repository.UpdateCartItem(cartItem); err != nil {
-			utils.ResponseError(c, http.StatusInternalServerError, "Failed to update cart item", err)
+
+		cartItem.Quantity = newQty
+		if err := h.cartRepo.UpdateCartItem(ctx, cartItem); err != nil {
+			log.Printf("Error updating cart item: %v", err)
+			utils.ResponseError(c, http.StatusInternalServerError, "Failed to update cart item", nil)
 			return
 		}
+
 	} else if errors.Is(err, gorm.ErrRecordNotFound) {
-		// Add new cart item
-		if (currentQtyInCart + req.Quantity) > productVariant.Stock {
+		// Item does not exist -> Create new
+		if int(productVariant.Stock) < req.Quantity {
 			utils.ResponseError(c, http.StatusBadRequest, "Product out of stock", nil)
 			return
 		}
-		err := repository.CreateCartItem(&models.CartItems{
+
+		newItem := &models.CartItem{
 			CartID:    cart.ID,
 			VariantID: req.VariantID,
 			Quantity:  req.Quantity,
-		})
-		if err != nil {
-			utils.ResponseError(c, http.StatusInternalServerError, "Failed to add cart item", err)
+		}
+		if err := h.cartRepo.CreateCartItem(ctx, newItem); err != nil {
+			log.Printf("Error creating cart item: %v", err)
+			utils.ResponseError(c, http.StatusInternalServerError, "Failed to add cart item", nil)
 			return
 		}
 	} else {
-		utils.ResponseError(c, http.StatusInternalServerError, "Failed to fetch cart item", err)
+		log.Printf("Error fetching cart item: %v", err)
+		utils.ResponseError(c, http.StatusInternalServerError, "Failed to process cart item", nil)
 		return
 	}
-	cacheKey := fmt.Sprintf("cart:%s", cart.ID.String())
 
-	// It's okay if this fails (Redis might be down), so just log it.
-	if err := config.RDB.Del(ctx, cacheKey).Err(); err != nil {
-		fmt.Println("Failed to clear cache:", err)
+	// 4. Invalidate Cache
+	cacheKey := fmt.Sprintf("cart:items:%s", cart.ID.String())
+	if err := h.redisClient.Del(ctx, cacheKey).Err(); err != nil {
+		log.Printf("Warning: Failed to clear cart cache for key %s: %v", cacheKey, err)
 	}
+
+	utils.ResponseSuccess(c, http.StatusOK, "Cart updated successfully", nil)
 }
 
-func GetAllCartItems(c *gin.Context) {
-	var ctx = context.Background()
-	val, ok := c.Get("userId")
-	if !ok {
+func (h *CartHandler) GetAllCartItems(c *gin.Context) {
+	userID, err := getUserIDFromContext(c)
+	if err != nil || userID == nil {
 		utils.ResponseError(c, http.StatusUnauthorized, "Unauthorized", nil)
 		return
 	}
 
-	userId, err := uuid.Parse(val.(string))
-	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": err})
-		return
-	}
-
-	cart, err := repository.GetCartByUserId(userId)
+	ctx := c.Request.Context()
+	cart, err := h.cartRepo.GetCartByUserID(ctx, *userID)
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			utils.ResponseError(c, http.StatusInternalServerError, "Cart does not exist", err)
+			utils.ResponseError(c, http.StatusNotFound, "Cart does not exist", nil)
 			return
-		} else {
-			utils.ResponseError(c, http.StatusInternalServerError, "Failed to fetch cart", err)
 		}
+		log.Printf("Error fetching cart: %v", err)
+		utils.ResponseError(c, http.StatusInternalServerError, "Failed to fetch cart", nil)
+		return
 	}
-	cacheKey := fmt.Sprintf("cart:%s", cart.ID.String())
-	cachedData, err := config.RDB.Get(ctx, cacheKey).Result()
 
+	cacheKey := fmt.Sprintf("cart:items:%s", cart.ID.String())
+	cachedData, err := h.redisClient.Get(ctx, cacheKey).Result()
+
+	// Cache Miss
 	if err == redis.Nil {
-		cartItems, err := repository.GetCartItems(cart.ID)
+		cartItems, err := h.cartRepo.GetCartItems(ctx, cart.ID)
 		if err != nil {
-			utils.ResponseError(c, http.StatusUnauthorized, "Failed to fetch", err)
+			log.Printf("Error fetching cart items from DB: %v", err)
+			utils.ResponseError(c, http.StatusInternalServerError, "Failed to fetch cart items", nil)
 			return
 		}
-		// Serialize data to JSON to store in Redis
-		jsonData, _ := json.Marshal(cartItems)
 
-		err = config.RDB.Set(ctx, cacheKey, jsonData, 24*time.Hour).Err() //24 hour
-		if err != nil {
-			fmt.Println("Failed to set cache:", err) // Log error but don't fail request
+		jsonData, _ := json.Marshal(cartItems)
+		if err := h.redisClient.Set(ctx, cacheKey, jsonData, 24*time.Hour).Err(); err != nil {
+			log.Printf("Warning: Failed to set cache for key %s: %v", cacheKey, err)
 		}
-		utils.ResponseSuccess(c, http.StatusOK, "data fetch successfully", cartItems)
+
+		utils.ResponseSuccess(c, http.StatusOK, "Data fetched successfully from DB", cartItems)
 		return
 	} else if err != nil {
-		fmt.Println("Redis Error:", err)
-		cartItems, err := repository.GetCartItems(cart.ID) // Fallback
+		// Redis Error (Fallback to DB)
+		log.Printf("Redis Error: %v. Falling back to DB.", err)
+		cartItems, err := h.cartRepo.GetCartItems(ctx, cart.ID)
 		if err != nil {
-			utils.ResponseError(c, http.StatusUnauthorized, "Failed to fetch", err)
+			utils.ResponseError(c, http.StatusInternalServerError, "Failed to fetch cart items", nil)
 			return
 		}
-		utils.ResponseSuccess(c, http.StatusOK, "data fetched from DB (Redis down)", cartItems)
+		utils.ResponseSuccess(c, http.StatusOK, "Data fetched from DB (Redis unavailable)", cartItems)
 		return
 	}
 
-	var cartItems []models.CartItems
+	// Cache Hit
+	var cartItems []models.CartItem
 	if err := json.Unmarshal([]byte(cachedData), &cartItems); err != nil {
-		utils.ResponseError(c, http.StatusInternalServerError, "Failed to parse cache", err)
+		log.Printf("Error unmarshalling cached cart items: %v", err)
+		utils.ResponseError(c, http.StatusInternalServerError, "Failed to parse cache", nil)
 		return
 	}
-	utils.ResponseSuccess(c, http.StatusOK, "data fetched from Redis", cartItems)
+
+	utils.ResponseSuccess(c, http.StatusOK, "Data fetched from Redis", cartItems)
 }
 
-func GetCart(c *gin.Context) {
-
-}
-
-func DeleteCart(c *gin.Context) {
-
-}
-
-func RemoveCartItemFromCart(c *gin.Context) {
-	ctx := context.Background()
-	val, ok := c.Get("userId")
-	if !ok {
+func (h *CartHandler) RemoveCartItemFromCart(c *gin.Context) {
+	userID, err := getUserIDFromContext(c)
+	if err != nil || userID == nil {
 		utils.ResponseError(c, http.StatusUnauthorized, "Unauthorized", nil)
 		return
 	}
 
-	userId, err := uuid.Parse(val.(string))
+	variantIDStr := c.Param("variant_id") // Adjusted to expect variant_id to match eCommerce standards
+	variantID, err := uuid.Parse(variantIDStr)
 	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": err})
-		return
-	}
-	cart, err := repository.GetCartByUserId(userId)
-	if err != nil {
-		utils.ResponseError(c, http.StatusInternalServerError, "Failed to fetch cart", err)
-		return
-	}
-	productIDStr := c.Param("product_id")
-	productID, err := uuid.Parse(productIDStr)
-	if err != nil {
-		utils.ResponseError(c, http.StatusBadRequest, "Invalid product ID", err)
-		return
-	}
-	err = repository.RemoveCartItemFrom(cart.ID, productID)
-	if err != nil {
-		utils.ResponseError(c, http.StatusInternalServerError, "Failed to remove cart item", err)
+		utils.ResponseError(c, http.StatusBadRequest, "Invalid variant ID", err.Error())
 		return
 	}
 
-	cacheKey := fmt.Sprintf("cart:%s", userId.String())
+	ctx := c.Request.Context()
+	cart, err := h.cartRepo.GetCartByUserID(ctx, *userID)
+	if err != nil {
+		utils.ResponseError(c, http.StatusNotFound, "Cart not found", err.Error())
+		return
+	}
 
-	// We ignore errors here because if the key doesn't exist, it's fine.
-	config.RDB.Del(ctx, cacheKey)
+	if err := h.cartRepo.RemoveCartItem(ctx, cart.ID, variantID); err != nil {
+		log.Printf("Error removing item %s from cart %s: %v", variantID, cart.ID, err)
+		utils.ResponseError(c, http.StatusInternalServerError, "Failed to remove cart item", nil)
+		return
+	}
+
+	// Correctly invalidate the cart items cache
+	cacheKey := fmt.Sprintf("cart:items:%s", cart.ID.String())
+	if err := h.redisClient.Del(ctx, cacheKey).Err(); err != nil {
+		log.Printf("Warning: Failed to clear cart cache for key %s: %v", cacheKey, err)
+	}
+
+	utils.ResponseSuccess(c, http.StatusOK, "Cart item removed successfully", nil)
 }
+
+// ==========================================
+// Placeholders
+// ==========================================
+
+func (h *CartHandler) GetCart(c *gin.Context) {
+	c.AbortWithStatusJSON(http.StatusNotImplemented, gin.H{"message": "Not implemented yet"})
+}
+
+func (h *CartHandler) DeleteCart(c *gin.Context) {
+	c.AbortWithStatusJSON(http.StatusNotImplemented, gin.H{"message": "Not implemented yet"})
+}
+
+// func (h *CartHandler) Checkout(c *gin.Context) {
+// 	c.AbortWithStatusJSON(http.StatusNotImplemented, gin.H{"message": "Not implemented yet"})
+// }
+
+// func (h *CartHandler) VerifyPayment(c *gin.Context) {
+// 	c.AbortWithStatusJSON(http.StatusNotImplemented, gin.H{"message": "Not implemented yet"})
+// }

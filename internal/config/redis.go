@@ -2,37 +2,44 @@ package config
 
 import (
 	"context"
-	"fmt"
+	"log"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/redis/go-redis/v9"
 )
 
+// RDB is the global Redis client instance (kept for backward compatibility if needed).
 var RDB *redis.Client
 
-var ctx = context.Background()
-
-func ConnectRedis() {
+// ConnectRedis initializes and returns the Redis client.
+func ConnectRedis() *redis.Client {
 	redisURL := strings.TrimSpace(os.Getenv("REDIS_URL"))
+	if redisURL == "" {
+		// Fallback to local default if REDIS_URL is not set in development
+		redisURL = "redis://localhost:6379"
+		log.Println("REDIS_URL not set, falling back to default: redis://localhost:6379")
+	}
 
 	opt, err := redis.ParseURL(redisURL)
 	if err != nil {
-		panic(fmt.Sprintf("Invalid REDIS_URL: %v", err))
-	}
-	RDB = redis.NewClient(opt)
-	// RDB = redis.NewClient(&redis.Options{
-	// 	Addr: "127.0.0.1:6379", // use IPv4 instead of [::1]
-	// 	// Addr: "localhost:6379", // Ideally, load this from env variables
-	// 	// Addr:     "redis:6379", // redis is the service name in docker-compose
-	// 	Password: "",
-	// 	DB:       0,
-	// })
-
-	// Test the connection immediately
-	if err := RDB.Ping(ctx).Err(); err != nil {
-		panic(fmt.Sprintf("Failed to connect to Redis: %v", err))
+		log.Fatalf("Invalid REDIS_URL configuration: %v", err)
 	}
 
-	fmt.Println("Connected to Redis successfully")
+	client := redis.NewClient(opt)
+
+	// Test the connection with a short timeout context
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	if err := client.Ping(ctx).Err(); err != nil {
+		log.Fatalf("Failed to connect to Redis server: %v", err)
+	}
+
+	log.Println("Connected to Redis successfully")
+
+	// Assign to global variable for global accessibility if your legacy code requires it
+	RDB = client
+	return client
 }

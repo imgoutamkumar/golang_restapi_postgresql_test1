@@ -1,37 +1,67 @@
 package repository
 
 import (
+	"context"
+	"errors"
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/goutamkumar/golang_restapi_postgresql_test1/internal/config"
 	"github.com/goutamkumar/golang_restapi_postgresql_test1/internal/models"
+	"gorm.io/gorm"
 )
 
-func GetCartByUserId(id uuid.UUID) (*models.Cart, error) {
+// ErrNotImplemented is a temporary error for placeholder functions.
+var ErrNotImplemented = errors.New("method not implemented yet")
+
+// CartRepository defines the interface for cart database operations.
+type CartRepository interface {
+	GetCartByUserID(ctx context.Context, userID uuid.UUID) (*models.Cart, error)
+	CreateCart(ctx context.Context, userID uuid.UUID) error
+	AddOrUpdateCartItem(ctx context.Context, userID uuid.UUID, productID uuid.UUID, qty int) error
+	CreateCartItem(ctx context.Context, cartItem *models.CartItem) error
+	UpdateCartItem(ctx context.Context, cartItem *models.CartItem) error
+	GetCartItem(ctx context.Context, cartID uuid.UUID, variantID uuid.UUID) (*models.CartItem, error)
+	GetCartItems(ctx context.Context, cartID uuid.UUID) ([]models.CartItem, error)
+	RemoveCartItem(ctx context.Context, cartID uuid.UUID, variantID uuid.UUID) error
+	ClearCart(ctx context.Context, userID uuid.UUID) error
+}
+
+type cartRepository struct {
+	db *gorm.DB
+}
+
+// NewCartRepository creates a new instance of CartRepository.
+func NewCartRepository(db *gorm.DB) CartRepository {
+	return &cartRepository{
+		db: db,
+	}
+}
+
+func (r *cartRepository) GetCartByUserID(ctx context.Context, userID uuid.UUID) (*models.Cart, error) {
 	var cart models.Cart
-	err := config.DB.Preload("CartItems").Where("user_id = ?", id).First(&cart).Error
+	err := r.db.WithContext(ctx).
+		Preload("CartItems").
+		Where("user_id = ?", userID).
+		First(&cart).
+		Error
+
 	return &cart, err
 }
 
-func CreateCart(userId uuid.UUID) error {
-	var cart models.Cart
-	cart.UserID = userId
-	err := config.DB.Create(&cart).Error
-	return err
+func (r *cartRepository) CreateCart(ctx context.Context, userID uuid.UUID) error {
+	cart := models.Cart{
+		UserID: userID,
+	}
+	return r.db.WithContext(ctx).Create(&cart).Error
 }
 
-func AddOrUpdateCartItem(userId uuid.UUID, productId uuid.UUID, qty int) {
-
+func (r *cartRepository) CreateCartItem(ctx context.Context, cartItem *models.CartItem) error {
+	return r.db.WithContext(ctx).Create(cartItem).Error
 }
 
-func CreateCartItem(cartItem *models.CartItems) error {
-	return config.DB.Create(cartItem).Error
-}
-
-func UpdateCartItem(cartItem *models.CartItems) error {
-	return config.DB.
-		Model(&models.CartItems{}).
+func (r *cartRepository) UpdateCartItem(ctx context.Context, cartItem *models.CartItem) error {
+	return r.db.WithContext(ctx).
+		Model(&models.CartItem{}).
 		Where("id = ?", cartItem.ID).
 		Updates(map[string]interface{}{
 			"quantity":   cartItem.Quantity,
@@ -39,35 +69,46 @@ func UpdateCartItem(cartItem *models.CartItems) error {
 		}).Error
 }
 
-func GetCartItem(cartId uuid.UUID, variantId uuid.UUID) (*models.CartItems, error) {
-	var cartItem models.CartItems
+func (r *cartRepository) GetCartItem(ctx context.Context, cartID uuid.UUID, variantID uuid.UUID) (*models.CartItem, error) {
+	var cartItem models.CartItem
 
-	err := config.DB.
-		Where("cart_id = ? AND variant_id = ?", cartId, variantId).
+	err := r.db.WithContext(ctx).
+		Where("cart_id = ? AND variant_id = ?", cartID, variantID).
 		First(&cartItem).
 		Error
 
 	return &cartItem, err
 }
 
-func GetCartItems(cartId uuid.UUID) ([]models.CartItems, error) {
-	var items []models.CartItems
-	err := config.DB.
-		Where("cart_id = ?", cartId).
+func (r *cartRepository) GetCartItems(ctx context.Context, cartID uuid.UUID) ([]models.CartItem, error) {
+	var items []models.CartItem
+	err := r.db.WithContext(ctx).
+		Where("cart_id = ?", cartID).
 		Preload("ProductVariant").
 		Find(&items).
 		Error
+
 	return items, err
 }
 
-func RemoveCartItemFrom(cartId uuid.UUID, variantId uuid.UUID) error {
-	return config.DB.
+func (r *cartRepository) RemoveCartItem(ctx context.Context, cartID uuid.UUID, variantID uuid.UUID) error {
+	return r.db.WithContext(ctx).
 		Unscoped().
-		Where("cart_id = ? AND variant_id = ?", cartId, variantId).
-		Delete(&models.CartItems{}).
+		Where("cart_id = ? AND variant_id = ?", cartID, variantID).
+		Delete(&models.CartItem{}).
 		Error
 }
 
-func ClearCart(userId uuid.UUID) {
+// ==========================================
+// Placeholders to be implemented
+// ==========================================
 
+func (r *cartRepository) AddOrUpdateCartItem(ctx context.Context, userID uuid.UUID, productID uuid.UUID, qty int) error {
+	// TODO: Implement Upsert logic (Check if item exists in cart -> update qty, else -> create new cart item)
+	return ErrNotImplemented
+}
+
+func (r *cartRepository) ClearCart(ctx context.Context, userID uuid.UUID) error {
+	// TODO: Delete all cart items belonging to the user's cart ID
+	return ErrNotImplemented
 }

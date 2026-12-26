@@ -6,72 +6,98 @@ import (
 	"github.com/goutamkumar/golang_restapi_postgresql_test1/internal/middleware"
 )
 
-func SetRoutes(r *gin.Engine) {
+// HandlerConfig holds all the instantiated handlers.
+// This prevents the use of global state and makes the router easily testable.
+type HandlerConfig struct {
+	UserHandler     *handlers.UserHandler
+	ProductHandler  *handlers.ProductHandler
+	CartHandler     *handlers.CartHandler
+	WishlistHandler *handlers.WishlistHandler
+}
 
-	//user routes
+// SetRoutes configures all application routes.
+func SetRoutes(r *gin.Engine, h HandlerConfig) {
 
-	user := r.Group("/users")
+	// ==========================================
+	// USER ROUTES
+	// ==========================================
+	users := r.Group("/users")
 	{
-		user.POST("/register", handlers.Register)
-		user.POST("/login", handlers.Login)
-		user.GET("/all", middleware.AuthMiddleware(), handlers.GetAllUsers)
-		// user.GET("/:id", middleware.AuthMiddleware(), handlers.GetUser)
-		user.GET("/userprofile", middleware.AuthMiddleware(), handlers.GetUserProfile)
-		user.GET("/user", middleware.AuthMiddleware(), handlers.GetUserByEmail)
-		user.POST("/password/forgot", handlers.SendOtpRequest)
-		user.POST("/password/verify", handlers.VerifyOtpRequest)
-		user.POST("/password/reset", handlers.PasswordReset)
-	}
-	productUser := user.Group("/")
-	productUser.Use(middleware.AuthMiddleware())
-	{
-		productUser.GET("/profile", handlers.GetUser)
-	}
+		// Public routes
+		users.POST("/register", h.UserHandler.Register)
+		users.POST("/login", h.UserHandler.Login)
+		users.POST("/password/forgot", h.UserHandler.SendOtpRequest)
+		users.POST("/password/verify", h.UserHandler.VerifyOtpRequest)
+		users.POST("/password/reset", h.UserHandler.PasswordReset)
 
-	// product routes
-
-	product := r.Group("/products")
-	{
-		product.GET("/all", handlers.GetAllProducts)
-
-		product.GET("/filters", handlers.GetFilters)
-		productProtected := product.Group("/")
-		productProtected.Use(middleware.AuthMiddleware())
+		// Protected routes
+		protectedUsers := users.Group("") // Group("") prevents double slashes (//)
+		protectedUsers.Use(middleware.AuthMiddleware())
 		{
-			product.GET("/allProducts", handlers.GetAllProductsForAdmin)
-			productProtected.GET("/:id", handlers.GetProductById)
-			productProtected.POST("/create", handlers.CreateNewProduct)
-			productProtected.PUT("/:id", handlers.UpdateProduct)
-			productProtected.DELETE("/:id", handlers.DeleteProduct)
-			productProtected.PATCH("/reorder-images", handlers.ProductImagesReorder)
-			productProtected.POST("/brand/create", handlers.CreateNewBrand)
-			productProtected.GET("/brand/all", handlers.GetAllBrands)
-			productProtected.POST("/category/create", handlers.CreateNewCategory)
-			productProtected.GET("/category/all", handlers.GetAllCategories)
-			productProtected.GET("/attribute/all", handlers.GetAllAttributes)
-			productProtected.GET("/attribute-value/:attributeId", handlers.GetAttributeValuesByAttributeId)
-			productProtected.POST("/attribute/create", handlers.CreateNewAttribute)
-			productProtected.POST("/attribute/value/create/:attributeId", handlers.CreateNewAttributeValue)
+			protectedUsers.GET("/all", h.UserHandler.GetAllUsers)
+			protectedUsers.GET("/userprofile", h.UserHandler.GetUserProfile)
+			protectedUsers.GET("/user", h.UserHandler.GetUserByEmail)
+			protectedUsers.GET("/profile", h.UserHandler.GetUser)
 		}
 	}
 
-	// cart routes
-
-	cart := r.Group(("/cart"))
-	cartUserProtected := cart.Group("/")
-	cartUserProtected.Use(middleware.AuthMiddleware())
+	// ==========================================
+	// PRODUCT ROUTES
+	// ==========================================
+	products := r.Group("/products")
 	{
-		cartUserProtected.GET("/items", handlers.GetAllCartItems)
-		cartUserProtected.POST("/item", handlers.AddOrUpdateCartItem)
-		cartUserProtected.POST("/checkout", handlers.Checkout)
-		cartUserProtected.POST("/verify-payment", handlers.VerifyPayment)
+		// Public routes
+		products.GET("/all", h.ProductHandler.GetAllProducts)
+		products.GET("/filters", h.ProductHandler.GetFilters)
+
+		// Protected routes
+		protectedProducts := products.Group("")
+		protectedProducts.Use(middleware.AuthMiddleware())
+		{
+			// Fixed Bug: Changed `product.GET` to `protectedProducts.GET` to enforce Auth
+			protectedProducts.GET("/allProducts", h.ProductHandler.GetAllProductsForAdmin)
+			protectedProducts.GET("/:id", h.ProductHandler.GetProductById)
+			protectedProducts.POST("/create", h.ProductHandler.CreateNewProduct)
+			protectedProducts.PUT("/:id", h.ProductHandler.UpdateProduct)
+			protectedProducts.DELETE("/:id", h.ProductHandler.DeleteProduct)
+			protectedProducts.PATCH("/reorder-images", h.ProductHandler.ProductImagesReorder)
+
+			// Catalog Data (Brands, Categories, Attributes)
+			protectedProducts.POST("/brand/create", h.ProductHandler.CreateNewBrand)
+			protectedProducts.GET("/brand/all", h.ProductHandler.GetAllBrands)
+
+			protectedProducts.POST("/category/create", h.ProductHandler.CreateNewCategory)
+			protectedProducts.GET("/category/all", h.ProductHandler.GetAllCategories)
+
+			protectedProducts.GET("/attribute/all", h.ProductHandler.GetAllAttributes)
+			protectedProducts.POST("/attribute/create", h.ProductHandler.CreateNewAttribute)
+
+			protectedProducts.GET("/attribute-value/:attributeId", h.ProductHandler.GetAttributeValuesByAttributeId)
+			protectedProducts.POST("/attribute/value/create/:attributeId", h.ProductHandler.CreateNewAttributeValue)
+		}
 	}
 
-	// Admin routes (admin authorized routes)
-	cartAdminProtected := cart.Group("/")
-	cartAdminProtected.Use(middleware.AuthMiddleware(), middleware.IsAuthorized("Admin"))
+	// ==========================================
+	// CART ROUTES
+	// ==========================================
+	cart := r.Group("/cart")
 	{
-		cartAdminProtected.GET("/:userId", handlers.GetCart)
-		cartAdminProtected.DELETE("/:userId", handlers.DeleteCart)
+		// Standard User Cart Routes
+		userCart := cart.Group("")
+		userCart.Use(middleware.AuthMiddleware())
+		{
+			userCart.GET("/items", h.CartHandler.GetAllCartItems)
+			userCart.POST("/item", h.CartHandler.AddOrUpdateCartItem)
+			userCart.POST("/checkout", h.CartHandler.Checkout)
+			userCart.POST("/verify-payment", h.CartHandler.VerifyPayment)
+		}
+
+		// Admin Cart Routes
+		adminCart := cart.Group("")
+		adminCart.Use(middleware.AuthMiddleware(), middleware.IsAuthorized("Admin"))
+		{
+			adminCart.GET("/:userId", h.CartHandler.GetCart)
+			adminCart.DELETE("/:userId", h.CartHandler.DeleteCart)
+		}
 	}
 }
