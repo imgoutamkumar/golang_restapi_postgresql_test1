@@ -1,11 +1,16 @@
-CREATE TYPE inventory_reason AS ENUM (
-    'RESTOCK',
-    'ORDER_PLACED',
-    'ORDER_CANCELLED',
-    'RETURNED',
-    'DAMAGED',
-    'MANUAL_ADJUSTMENT'
-);
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_type WHERE typname = 'inventory_reason') THEN
+        CREATE TYPE inventory_reason AS ENUM (
+            'RESTOCK',
+            'ORDER_PLACED',
+            'ORDER_CANCELLED',
+            'RETURNED',
+            'DAMAGED',
+            'MANUAL_ADJUSTMENT'
+        );
+    END IF;
+END $$;
 -- 1. Warehouses
 -- Stores physical locations where inventory is kept.
 CREATE TABLE IF NOT EXISTS warehouses (

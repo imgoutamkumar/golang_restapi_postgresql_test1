@@ -28,16 +28,13 @@ func GetUserByUUID(id uuid.UUID) (*models.User, error) {
 
 func GetUserByEmail(email string) (*models.User, error) {
 	var user models.User
-
 	err := config.DB.
 		Preload("Role").
-		Where("email = ?", email).
+		Where("LOWER(email) = LOWER(?)", email).
 		Take(&user).Error
-
 	if err != nil {
 		return nil, err
 	}
-
 	return &user, nil
 }
 
@@ -54,28 +51,38 @@ func GetAllUsers() ([]models.User, error) {
 func FilterAndSearchUsers(params dto.UserFilterParams) (*[]models.User, int64, error) {
 	var users []models.User
 	var total int64
+
+	if params.Page < 1 {
+		params.Page = 1
+	}
+	if params.Limit <= 0 {
+		params.Limit = 20
+	}
 	offset := (params.Page - 1) * params.Limit
+
 	query := config.DB.Model(&models.User{})
 	if params.FullName != "" {
-		query = query.Where("fullname ILIKE ?", "%"+params.FullName+"%")
+		query = query.Where("users.fullname ILIKE ?", "%"+params.FullName+"%")
 	}
 
-	// 3. Filter by Product Name (Joined via Orders -> OrderItems -> Products)
 	if params.ProductName != "" {
-		// Path: Users -> Orders -> OrderItems -> Products
-		query = query.Joins("JOIN orders ON orders.user_id = users.id").
+		query = query.
+			Joins("JOIN orders ON orders.user_id = users.id AND orders.deleted_at IS NULL").
 			Joins("JOIN order_items ON order_items.order_id = orders.id").
-			Joins("JOIN products ON order_items.product_id = products.id").
-			Where("products.product_name ILIKE ?", "%"+params.ProductName+"%").
+			Joins("JOIN product_variants ON order_items.variant_id = product_variants.id AND product_variants.deleted_at IS NULL").
+			Joins("JOIN products ON product_variants.product_id = products.id AND products.deleted_at IS NULL").
+			Where("products.name ILIKE ?", "%"+params.ProductName+"%").
 			Group("users.id")
 	}
 
 	if err := config.DB.Table("(?) as sub", query).Count(&total).Error; err != nil {
 		return nil, 0, err
 	}
-	err := query.Limit(params.Limit).
+
+	err := query.
+		Limit(params.Limit).
 		Offset(offset).
-		Preload("Orders.OrderItems.Product").
+		Preload("Orders.OrderItems.Variant.Product").
 		Find(&users).Error
 
 	return &users, total, err

@@ -1,0 +1,11 @@
+DROP TABLE IF EXISTS banner_images;
+DROP TABLE IF EXISTS banners;
+DROP TABLE IF EXISTS product_images;
+DROP TABLE IF EXISTS variant_attributes;
+DROP TABLE IF EXISTS product_variants;
+DROP TABLE IF EXISTS products;
+DROP TABLE IF EXISTS attribute_values;
+DROP TABLE IF EXISTS attribute_types;
+DROP TABLE IF EXISTS categories;
+DROP TABLE IF EXISTS brands;
+DROP TABLE IF EXISTS sellers;

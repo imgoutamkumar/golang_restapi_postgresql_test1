@@ -1,52 +1,48 @@
 include .env
 export
 
+# Defaults (prevents accidental full rollback if N is omitted)
+MIGRATIONS_DIR ?= migrations
+N ?= 1
 
-# Create a new migration file
+# Prefer Neon's non-pooler DIRECT_DB_URL for migrations; fall back to DB_URL locally
+MIGRATE_DB := $(if $(DIRECT_DB_URL),$(DIRECT_DB_URL),$(DB_URL))
+
+.PHONY: migration migrate-up migrate-down migrate-force migration-version migrate-drop-all migrate-fresh
+
+# Create a new sequential .up.sql and .down.sql pair
+# Usage: make migration name=add_warehouses
 migration:
 	migrate create -ext sql -dir $(MIGRATIONS_DIR) -seq $(name)
 
-# Run migration up
+# Apply all pending migrations
+# Usage: make migrate-up
 migrate-up:
-	migrate -path $(MIGRATIONS_DIR) -database "$(DB_URL)" -verbose up
+	migrate -path $(MIGRATIONS_DIR) -database "$(MIGRATE_DB)" -verbose up
 
-# Run down N migrations (default 1)
+# Roll back the last N migrations (defaults to 1)
+# Usage: make migrate-down  OR  make migrate-down N=2
 migrate-down:
-	migrate -path $(MIGRATIONS_DIR) -database "$(DB_URL)" -verbose down $(N)
+	migrate -path $(MIGRATIONS_DIR) -database "$(MIGRATE_DB)" -verbose down $(N)
 
-
-# Force database to a specific version (helpful for dirty state)
+# Clear a "dirty" migration state by forcing a specific version number
+# Usage: make migrate-force V=7
 migrate-force:
-	migrate -path $(MIGRATIONS_DIR) -database "$(DB_URL)" force $(V)
+	migrate -path $(MIGRATIONS_DIR) -database "$(MIGRATE_DB)" force $(V)
 
-# Reset DB (DEV only: force version 0 then run all migrations)
-migrate-reset:
-	migrate -path $(MIGRATIONS_DIR) -database "$(DB_URL)" force 0
-	migrate -path $(MIGRATIONS_DIR) -database "$(DB_URL)" -verbose up
-
+# Check current migration version and whether the DB is dirty
+# Usage: make migration-version
 migration-version:
 	@echo "Checking current migration version..."
-	migrate -path $(MIGRATIONS_DIR) -database "$(DB_URL)" -verbose version
+	migrate -path $(MIGRATIONS_DIR) -database "$(MIGRATE_DB)" -verbose version
 
+# DEV ONLY: Wipe every table, type, and schema_migrations row in the database
+# Usage: make migrate-drop-all
 migrate-drop-all:
-	migrate -path $(MIGRATIONS_DIR) -database "$(DB_URL)" -verbose down -all
+	migrate -path $(MIGRATIONS_DIR) -database "$(MIGRATE_DB)" -verbose drop -f
 
-# make migrate-drop-all
-# make migrate-up
-
-
-migrate-reset-all:
-	migrate -path $(MIGRATIONS_DIR) -database "$(DB_URL)" -verbose down -all
-	migrate -path $(MIGRATIONS_DIR) -database "$(DB_URL)" -verbose up
-
-
-# Example usage:
-# make migration name=initial_tables
-# make migrate-up
-# make migrate-down N=1
-# make migrate-force V=0
-# make migrate-reset
-
-
-# Note:
-# Makefiles require TAB for indentation. Spaces will break it silently.
+# DEV ONLY: Full fresh reset (wipe everything, then apply all migrations from 000001)
+# Usage: make migrate-fresh
+migrate-fresh:
+	migrate -path $(MIGRATIONS_DIR) -database "$(MIGRATE_DB)" -verbose drop -f
+	migrate -path $(MIGRATIONS_DIR) -database "$(MIGRATE_DB)" -verbose up
