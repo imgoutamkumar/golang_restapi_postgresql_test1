@@ -1,26 +1,30 @@
 package repository
 
 import (
+	"context"
+	"time"
+
 	"github.com/google/uuid"
 	"github.com/goutamkumar/golang_restapi_postgresql_test1/internal/config"
 	"github.com/goutamkumar/golang_restapi_postgresql_test1/internal/dto"
 	"github.com/goutamkumar/golang_restapi_postgresql_test1/internal/models"
+	"gorm.io/gorm"
 )
-
-func Login() {
-
-}
 
 func Register(user *models.User) (*models.User, error) {
 	if err := config.DB.Create(user).Error; err != nil {
 		return nil, err
+	}
+	// Preload Role so ToUserResponse returns the actual role name
+	if err := config.DB.Preload("Role").First(user, "id = ?", user.ID).Error; err != nil {
+		return user, nil
 	}
 	return user, nil
 }
 
 func GetUserByUUID(id uuid.UUID) (*models.User, error) {
 	var user models.User
-	if err := config.DB.First(&user, "id = ?", id).Error; err != nil {
+	if err := config.DB.Preload("Role").First(&user, "id = ?", id).Error; err != nil {
 		return nil, err
 	}
 	return &user, nil
@@ -38,13 +42,38 @@ func GetUserByEmail(email string) (*models.User, error) {
 	return &user, nil
 }
 
+func IsPhoneTakenByOtherUser(phone string, excludeUserID uuid.UUID) (bool, error) {
+	var count int64
+	query := config.DB.Model(&models.User{}).Where("phone = ?", phone)
+	if excludeUserID != uuid.Nil {
+		query = query.Where("id <> ?", excludeUserID)
+	}
+	if err := query.Count(&count).Error; err != nil {
+		return false, err
+	}
+	return count > 0, nil
+}
+
+func UpdateUserProfile(ctx context.Context, userID uuid.UUID, updates map[string]any) error {
+	return config.DB.WithContext(ctx).
+		Model(&models.User{}).
+		Where("id = ?", userID).
+		Updates(updates).Error
+}
+
+func UpdateLastLogin(userID uuid.UUID) error {
+	now := time.Now()
+	return config.DB.
+		Model(&models.User{}).
+		Where("id = ?", userID).
+		Update("last_login", &now).Error
+}
+
 func GetAllUsers() ([]models.User, error) {
 	var users []models.User
-
 	result := config.DB.
 		Select("id", "username", "email", "created_at").
 		Find(&users)
-
 	return users, result.Error
 }
 
@@ -88,14 +117,13 @@ func FilterAndSearchUsers(params dto.UserFilterParams) (*[]models.User, int64, e
 	return &users, total, err
 }
 
-func CreatePasswordReset(reset_password *models.PasswordReset) error {
+func CreatePasswordReset(resetPassword *models.PasswordReset) error {
 	reset := &models.PasswordReset{
-		UserID:    reset_password.UserID,
-		OTPHash:   reset_password.OTPHash,
-		ExpiresAt: reset_password.ExpiresAt,
+		UserID:    resetPassword.UserID,
+		OTPHash:   resetPassword.OTPHash,
+		ExpiresAt: resetPassword.ExpiresAt,
 	}
-	err := config.DB.Create(reset).Error
-	return err
+	return config.DB.Create(reset).Error
 }
 
 func UpdatePasswordReset(reset *models.PasswordReset) error {
@@ -103,10 +131,20 @@ func UpdatePasswordReset(reset *models.PasswordReset) error {
 }
 
 func UpdateUserPassword(userID uuid.UUID, hashedPassword string) error {
-	return config.DB.
-		Model(&models.User{}).
+	return UpdateUserPasswordTx(nil, userID, hashedPassword)
+}
+
+func UpdateUserPasswordTx(tx *gorm.DB, userID uuid.UUID, hashedPassword string) error {
+	db := tx
+	if db == nil {
+		db = config.DB
+	}
+	return db.Model(&models.User{}).
 		Where("id = ?", userID).
-		Update("password", hashedPassword).Error
+		Updates(map[string]any{
+			"password":      hashedPassword,
+			"token_version": gorm.Expr("token_version + 1"),
+		}).Error
 }
 
 func DeletePasswordResetByUserID(userID string) error {
@@ -128,4 +166,33 @@ func DeletePasswordReset(id uuid.UUID) error {
 	return config.DB.
 		Where("id = ?", id).
 		Delete(&models.PasswordReset{}).Error
+}
+
+func MarkEmailVerified(tx *gorm.DB, userID uuid.UUID) error {
+	db := tx
+	if db == nil {
+		db = config.DB
+	}
+	now := time.Now()
+	return db.Model(&models.User{}).
+		Where("id = ?", userID).
+		Updates(map[string]any{
+			"email_verified":    true,
+			"email_verified_at": &now,
+		}).Error
+}
+
+func MarkPhoneVerified(tx *gorm.DB, userID uuid.UUID, phone string) error {
+	db := tx
+	if db == nil {
+		db = config.DB
+	}
+	now := time.Now()
+	return db.Model(&models.User{}).
+		Where("id = ?", userID).
+		Updates(map[string]any{
+			"phone":             phone,
+			"phone_verified":    true,
+			"phone_verified_at": &now,
+		}).Error
 }

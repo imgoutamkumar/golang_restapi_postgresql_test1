@@ -62,3 +62,4 @@ type OrderStatusHistory struct {
 }
 
 func (OrderStatusHistory) TableName() string { return "order_status_history" }
+

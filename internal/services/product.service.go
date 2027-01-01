@@ -5,28 +5,56 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"mime/multipart"
+	"regexp"
+	"strings"
 	"sync"
+	"time"
 
 	"github.com/google/uuid"
-	"github.com/redis/go-redis/v9"
-	"golang.org/x/sync/errgroup"
-
 	"github.com/goutamkumar/golang_restapi_postgresql_test1/internal/dto"
 	"github.com/goutamkumar/golang_restapi_postgresql_test1/internal/models"
 	"github.com/goutamkumar/golang_restapi_postgresql_test1/internal/repository"
 	"github.com/goutamkumar/golang_restapi_postgresql_test1/internal/utils"
+	"github.com/redis/go-redis/v9"
 )
 
-// ErrCacheMiss is returned when an item is not found in Redis.
-var ErrCacheMiss = errors.New("item not found in cache")
+const (
+	cacheKeyProductPrefix = "product:details:"
+	cacheKeyFilters       = "catalog:filters:v1"
+	cacheKeyNewArrivals   = "catalog:new_arrivals:v1"
+	cacheKeyBestSellers   = "catalog:best_sellers:v1"
 
-// ProductService defines the interface for product business logic.
+	productCacheTTL = 15 * time.Minute
+	catalogCacheTTL = 10 * time.Minute
+	maxUploadConcur = 4
+)
+
+var (
+	ErrForbiddenAction = errors.New("not authorized to modify this product")
+	slugNonAlphaRegex  = regexp.MustCompile(`[^a-z0-9]+`)
+)
+
 type ProductService interface {
-	GetProductImages(ctx context.Context, productID string) ([]dto.ProductImageResponse, error)
-	GetVariantWithCache(ctx context.Context, variantID string) (*models.ProductVariant, error)
-	CreateProduct(ctx context.Context, req *dto.CreateProductRequest, userID uuid.UUID, variantFiles map[int][]*multipart.FileHeader) (*models.Product, error)
-	GetVariantByID(ctx context.Context, productID string, variantID string) (*dto.ProductVariantResponse, error)
+	CreateProduct(ctx context.Context, req *dto.CreateProductRequest, createdBy uuid.UUID, variantFiles map[int][]*multipart.FileHeader) (*dto.ProductResponse, error)
+	GetProductByID(ctx context.Context, productID uuid.UUID, userID *uuid.UUID) (*dto.ProductResponse, error)
+	UpdateProduct(ctx context.Context, productID, actorID uuid.UUID, isAdmin bool, req *dto.UpdateProductRequest) (*dto.ProductResponse, error)
+	UpdateProductStatus(ctx context.Context, productID, actorID uuid.UUID, isAdmin bool, status string) error
+	DeleteProduct(ctx context.Context, productID, actorID uuid.UUID, isAdmin bool) error
+
+	AddVariant(ctx context.Context, productID uuid.UUID, input dto.CreateVariantInput, files []*multipart.FileHeader) (*models.ProductVariant, error)
+	UpdateVariant(ctx context.Context, variantID uuid.UUID, req *dto.UpdateVariantRequest) error
+	DeleteVariant(ctx context.Context, variantID uuid.UUID) error
+	AdjustVariantStock(ctx context.Context, variantID uuid.UUID, req *dto.AdjustStockRequest) (int, error)
+	ReorderImages(ctx context.Context, req dto.ReorderProductImagesRequest) error
+	DeleteImage(ctx context.Context, imageID uuid.UUID) error
+
+	GetFilters(ctx context.Context) (*dto.FiltersResponse, error)
+	GetNewArrivals(ctx context.Context, limit int) ([]dto.ProductResponse, error)
+	GetBestSellers(ctx context.Context, limit int) ([]dto.ProductResponse, error)
+	InvalidateCatalogCaches(ctx context.Context)
+	InvalidateProductCache(ctx context.Context, productID uuid.UUID)
 }
 
 type productService struct {
@@ -34,7 +62,6 @@ type productService struct {
 	redis *redis.Client
 }
 
-// NewProductService creates a new instance of the product service.
 func NewProductService(repo repository.ProductRepository, redisClient *redis.Client) ProductService {
 	return &productService{
 		repo:  repo,
@@ -42,180 +69,699 @@ func NewProductService(repo repository.ProductRepository, redisClient *redis.Cli
 	}
 }
 
-// GetProductImages retrieves all images for a specific product.
-func (s *productService) GetProductImages(ctx context.Context, productID string) ([]dto.ProductImageResponse, error) {
-	images, err := s.repo.GetImagesByProductID(ctx, productID)
-	if err != nil {
-		return nil, fmt.Errorf("failed to get product images from repository: %w", err)
-	}
+// ==========================================
+// CREATE PRODUCT (CONCURRENT MEDIA + ROLLBACK)
+// ==========================================
 
-	responseImages := make([]dto.ProductImageResponse, len(images))
-	for i, img := range images {
-		responseImages[i] = dto.ProductImageResponse{
-			ID:        img.ID.String(),
-			URL:       img.ImageURL,
-			IsPrimary: img.IsPrimary,
-			PublicID:  img.PublicID,
-		}
-	}
-
-	return responseImages, nil
-}
-
-// GetVariantWithCache attempts to fetch a product variant from Redis cache.
-func (s *productService) GetVariantWithCache(ctx context.Context, variantID string) (*models.ProductVariant, error) {
-	cacheKey := fmt.Sprintf("product_variant:details:%s", variantID)
-
-	val, err := s.redis.Get(ctx, cacheKey).Result()
-	if err != nil {
-		if errors.Is(err, redis.Nil) {
-			return nil, ErrCacheMiss
-		}
-		// Log this in production, but we return the error to let the caller decide on DB fallback
-		return nil, fmt.Errorf("redis error while fetching variant %s: %w", variantID, err)
-	}
-
-	var productVariant models.ProductVariant
-	if err := json.Unmarshal([]byte(val), &productVariant); err != nil {
-		return nil, fmt.Errorf("failed to unmarshal cached variant %s: %w", variantID, err)
-	}
-
-	return &productVariant, nil
-}
-
-// CreateProduct orchestrates the creation of a product, its variants, and concurrent image uploads.
-func (s *productService) CreateProduct(ctx context.Context, req *dto.CreateProductRequest, userID uuid.UUID, variantFiles map[int][]*multipart.FileHeader) (*models.Product, error) {
+func (s *productService) CreateProduct(
+	ctx context.Context,
+	req *dto.CreateProductRequest,
+	createdBy uuid.UUID,
+	variantFiles map[int][]*multipart.FileHeader,
+) (*dto.ProductResponse, error) {
 	brandID, err := uuid.Parse(req.BrandID)
 	if err != nil {
-		return nil, fmt.Errorf("invalid brand ID format: %w", err)
+		return nil, fmt.Errorf("invalid brand_id: %w", err)
 	}
-
 	categoryID, err := uuid.Parse(req.CategoryID)
 	if err != nil {
-		return nil, fmt.Errorf("invalid category ID format: %w", err)
+		return nil, fmt.Errorf("invalid category_id: %w", err)
 	}
 
-	var variantReqs []dto.CreateVariantRequest
-	if err := json.Unmarshal([]byte(req.VariantsJSON), &variantReqs); err != nil {
-		return nil, fmt.Errorf("failed to parse variants JSON: %w", err)
+	var variantInputs []dto.CreateVariantInput
+	if err := json.Unmarshal([]byte(req.VariantsJSON), &variantInputs); err != nil {
+		return nil, fmt.Errorf("invalid variants JSON payload: %w", err)
+	}
+	if len(variantInputs) == 0 {
+		return nil, errors.New("at least one product variant is required")
 	}
 
-	product := &models.Product{
-		ID:               uuid.New(),
-		Name:             req.Name,
-		BrandID:          brandID,
-		CategoryID:       categoryID,
-		ShortDescription: req.ShortDescription,
-		Description:      req.Description,
-		Status:           models.ProductStatus(req.Status),
-		Currency:         req.Currency,
-		Slug:             utils.GenerateSlug(req.Name),
-		CreatedBy:        userID,                                          // Fixed: Storing UUID as string based on your handler usage
-		Variants:         make([]models.ProductVariant, len(variantReqs)), // Pre-allocate to allow pointer mutation
-	}
-
-	variantAttrMap := make(map[uuid.UUID][]uuid.UUID)
-
-	var uploadedPublicIDs []string
-	var mu sync.Mutex
-
-	eg, _ := errgroup.WithContext(ctx)
-	folderPath := fmt.Sprintf("fashion/products/%s", product.ID.String())
-
-	for i, vReq := range variantReqs {
-		files := variantFiles[i]
-		if len(files) == 0 {
-			return nil, fmt.Errorf("images required for variant at index %d", i)
-		}
-		if vReq.PrimaryIndex < 0 || vReq.PrimaryIndex >= len(files) {
-			return nil, fmt.Errorf("invalid primary image index %d for variant index %d", vReq.PrimaryIndex, i)
-		}
-
-		// Update the pre-allocated variant slice directly
-		vPtr := &product.Variants[i]
-		vPtr.ID = uuid.New()
-		vPtr.ProductID = product.ID
-		vPtr.Sku = vReq.SKU
-		vPtr.Price = int64(vReq.Price)
-		vPtr.Stock = vReq.Stock
-		vPtr.DiscountPercent = vReq.DiscountPercent
-		vPtr.IsDefault = *vReq.IsDefault
-		vPtr.Status = models.ProductStatus(vReq.Status)
-		vPtr.Slug = utils.GenerateSlug(vReq.SKU)
-		vPtr.Images = make([]models.ProductImage, len(files))
-
-		// Parse attributes synchronously
-		var attrIDs []uuid.UUID
-		for _, attrStr := range vReq.AttributeValueIDs {
-			parsedID, err := uuid.Parse(attrStr)
-			if err != nil {
-				return nil, fmt.Errorf("invalid attribute ID format '%s': %w", attrStr, err)
-			}
-			attrIDs = append(attrIDs, parsedID)
-		}
-		variantAttrMap[vPtr.ID] = attrIDs
-
-		// Schedule concurrent uploads
-		for imgIdx, fileHeader := range files {
-			imgIdx, fileHeader := imgIdx, fileHeader // Capture for goroutine closure
-
-			eg.Go(func() error {
-				// Note: If Cloudinary utility supports Context, pass egCtx to it for cancellation support.
-				uploadData, err := utils.UploadFileToCloudinary(fileHeader, folderPath)
-				if err != nil {
-					return fmt.Errorf("failed to upload image %s: %w", fileHeader.Filename, err)
-				}
-
-				// Thread-safe update of the specific index in the slice (no mutex needed for this)
-				vPtr.Images[imgIdx] = models.ProductImage{
-					VariantID: vPtr.ID,
-					ImageURL:  uploadData.ImageUrl,
-					IsPrimary: imgIdx == vReq.PrimaryIndex,
-					SortOrder: imgIdx,
-					PublicID:  uploadData.Public_Id,
-				}
-
-				// Mutex required ONLY for appending to the shared tracker slice
-				mu.Lock()
-				uploadedPublicIDs = append(uploadedPublicIDs, uploadData.Public_Id)
-				mu.Unlock()
-
-				return nil
-			})
-		}
-	}
-
-	// Wait for all uploads to complete
-	if err := eg.Wait(); err != nil {
-		s.cleanupUploadedImages(uploadedPublicIDs) // Rollback partial uploads
+	// Upload all variant images concurrently before opening the DB transaction
+	uploadedImages, uploadedPublicIDs, err := s.uploadAllVariantImages(ctx, variantFiles)
+	if err != nil {
+		s.cleanupCloudinaryAsync(uploadedPublicIDs)
 		return nil, err
 	}
 
-	// Save everything via the repository layer (Handles DB Transaction)
-	if err := s.repo.CreateProduct(ctx, product, variantAttrMap); err != nil {
-		s.cleanupUploadedImages(uploadedPublicIDs) // Rollback if DB commit fails
-		return nil, fmt.Errorf("failed to save product to database: %w", err)
+	productID := uuid.New()
+	productStatus := normalizeProductStatus(req.Status)
+	currency := strings.ToUpper(strings.TrimSpace(req.Currency))
+	if currency == "" {
+		currency = "INR"
 	}
 
+	isReturnable := true
+	if req.IsReturnable != nil {
+		isReturnable = *req.IsReturnable
+	}
+	isCod := true
+	if req.IsCodAvailable != nil {
+		isCod = *req.IsCodAvailable
+	}
+
+	hasExplicitDefault := false
+	for _, vi := range variantInputs {
+		if vi.IsDefault {
+			hasExplicitDefault = true
+			break
+		}
+	}
+
+	variants := make([]models.ProductVariant, 0, len(variantInputs))
+	variantAttrMap := make(map[uuid.UUID][]uuid.UUID, len(variantInputs))
+	var minBasePrice int64 = -1
+
+	for idx, vi := range variantInputs {
+		if strings.TrimSpace(vi.SKU) == "" {
+			s.cleanupCloudinaryAsync(uploadedPublicIDs)
+			return nil, fmt.Errorf("variant #%d: SKU is required", idx+1)
+		}
+		if vi.Price <= 0 {
+			s.cleanupCloudinaryAsync(uploadedPublicIDs)
+			return nil, fmt.Errorf("variant #%d: price must be greater than 0", idx+1)
+		}
+		if vi.Stock < 0 {
+			s.cleanupCloudinaryAsync(uploadedPublicIDs)
+			return nil, fmt.Errorf("variant #%d: stock cannot be negative", idx+1)
+		}
+
+		attrIDs := make([]uuid.UUID, 0, len(vi.AttributeValueIDs))
+		for _, rawAttrID := range vi.AttributeValueIDs {
+			parsed, err := uuid.Parse(rawAttrID)
+			if err != nil {
+				s.cleanupCloudinaryAsync(uploadedPublicIDs)
+				return nil, fmt.Errorf("variant #%d: invalid attribute value ID %q", idx+1, rawAttrID)
+			}
+			attrIDs = append(attrIDs, parsed)
+		}
+
+		variantID := uuid.New()
+		minorPrice := dto.RupeesToMinorUnits(vi.Price)
+		if minBasePrice == -1 || minorPrice < minBasePrice {
+			minBasePrice = minorPrice
+		}
+
+		vStatus := normalizeProductStatus(vi.Status)
+		if vi.Status == "" {
+			vStatus = models.ProductActive
+		}
+
+		isDef := vi.IsDefault
+		if !hasExplicitDefault && idx == 0 {
+			isDef = true
+		}
+
+		varImgs := uploadedImages[idx]
+		for imgIdx := range varImgs {
+			varImgs[imgIdx].VariantID = variantID
+			varImgs[imgIdx].IsPrimary = imgIdx == vi.PrimaryIndex
+		}
+
+		variants = append(variants, models.ProductVariant{
+			ID:              variantID,
+			ProductID:       productID,
+			Sku:             strings.ToUpper(strings.TrimSpace(vi.SKU)),
+			Price:           minorPrice,
+			DiscountPercent: vi.DiscountPercent,
+			IsDefault:       isDef,
+			Stock:           vi.Stock,
+			Status:          vStatus,
+			WeightGrams:     vi.WeightGrams,
+			LengthCm:        vi.LengthCm,
+			BreadthCm:       vi.BreadthCm,
+			HeightCm:        vi.HeightCm,
+			HSNCode:         strings.TrimSpace(vi.HSNCode),
+			TaxRatePercent:  vi.TaxRatePercent,
+			Slug:            generateUniqueSlug(vi.SKU),
+			Images:          varImgs,
+		})
+		variantAttrMap[variantID] = attrIDs
+	}
+
+	product := &models.Product{
+		ID:               productID,
+		Name:             strings.TrimSpace(req.Name),
+		BrandID:          brandID,
+		CategoryID:       categoryID,
+		ShortDescription: strings.TrimSpace(req.ShortDescription),
+		Description:      strings.TrimSpace(req.Description),
+		BasePrice:        minBasePrice,
+		Currency:         currency,
+		Status:           productStatus,
+		IsReturnable:     isReturnable,
+		IsCodAvailable:   isCod,
+		CreatedBy:        createdBy,
+		Slug:             generateUniqueSlug(req.Name),
+		Variants:         variants,
+	}
+
+	if err := s.repo.CreateProduct(ctx, product, variantAttrMap); err != nil {
+		s.cleanupCloudinaryAsync(uploadedPublicIDs)
+		return nil, err
+	}
+
+	s.InvalidateCatalogCaches(ctx)
+	return s.repo.GetProductByUUID(ctx, productID)
+}
+
+// ==========================================
+// PRODUCT READS WITH REDIS CACHE-ASIDE
+// ==========================================
+
+func (s *productService) GetProductByID(ctx context.Context, productID uuid.UUID, userID *uuid.UUID) (*dto.ProductResponse, error) {
+	cacheKey := cacheKeyProductPrefix + productID.String()
+
+	if cached, ok := s.getJSONCache(ctx, cacheKey); ok {
+		var resp dto.ProductResponse
+		if err := json.Unmarshal(cached, &resp); err == nil {
+			if userID != nil {
+				resp.IsWishlisted = s.repo.IsProductWishlisted(ctx, *userID, productID)
+			}
+			return &resp, nil
+		}
+	}
+
+	product, err := s.repo.GetProductByUUID(ctx, productID)
+	if err != nil {
+		return nil, err
+	}
+
+	s.setJSONCache(ctx, cacheKey, product, productCacheTTL)
+
+	if userID != nil {
+		product.IsWishlisted = s.repo.IsProductWishlisted(ctx, *userID, productID)
+	}
 	return product, nil
 }
 
-// GetVariantByID retrieves a specific variant directly from the DB.
-func (s *productService) GetVariantByID(ctx context.Context, productID string, variantID string) (*dto.ProductVariantResponse, error) {
-	productVariant, err := s.repo.GetVariantByID(ctx, productID, variantID)
-	if err != nil {
-		return nil, fmt.Errorf("failed to retrieve product variant (ID: %s): %w", variantID, err)
-	}
-	return productVariant, nil
-}
-
-// cleanupUploadedImages acts as a rollback mechanism for third-party storage.
-// It is fired synchronously here to guarantee cleanup before returning an error to the user.
-func (s *productService) cleanupUploadedImages(publicIDs []string) {
-	for _, publicID := range publicIDs {
-		// Log errors internally if deletion fails; don't break the rollback loop.
-		if err := utils.DeleteFileFromCloudinary(publicID); err != nil {
-			fmt.Printf("[Cleanup Warning] Failed to delete orphaned image %s from Cloudinary: %v\n", publicID, err)
+func (s *productService) GetFilters(ctx context.Context) (*dto.FiltersResponse, error) {
+	if cached, ok := s.getJSONCache(ctx, cacheKeyFilters); ok {
+		var filters dto.FiltersResponse
+		if err := json.Unmarshal(cached, &filters); err == nil {
+			return &filters, nil
 		}
 	}
+
+	brands, err := s.repo.GetBrands(ctx)
+	if err != nil {
+		return nil, err
+	}
+	categories, err := s.repo.GetAllCategories(ctx)
+	if err != nil {
+		return nil, err
+	}
+	attrTypes, err := s.repo.GetAttributeTypes(ctx)
+	if err != nil {
+		return nil, err
+	}
+	priceRange, _ := s.repo.GetPriceRange(ctx)
+
+	brandDTOs := make([]dto.BrandResponse, len(brands))
+	for i, b := range brands {
+		brandDTOs[i] = dto.BrandResponse{ID: b.ID.String(), Name: b.Name}
+	}
+
+	catDTOs := make([]dto.CategoryResponse, len(categories))
+	for i, c := range categories {
+		var pid *string
+		if c.ParentID != nil {
+			v := c.ParentID.String()
+			pid = &v
+		}
+		catDTOs[i] = dto.CategoryResponse{ID: c.ID.String(), Name: c.Name, ParentID: pid}
+	}
+
+	attrDTOs := make([]dto.AttributeTypeResponse, len(attrTypes))
+	for i, at := range attrTypes {
+		vals := make([]dto.AttributeValueResponse, len(at.Values))
+		for j, v := range at.Values {
+			vals[j] = dto.AttributeValueResponse{
+				ID:       v.ID.String(),
+				Value:    v.Value,
+				MetaInfo: v.MetaInfo,
+			}
+		}
+		attrDTOs[i] = dto.AttributeTypeResponse{
+			ID:     at.ID.String(),
+			Name:   at.Name,
+			Values: vals,
+		}
+	}
+
+	resp := &dto.FiltersResponse{
+		Brands:     brandDTOs,
+		Categories: catDTOs,
+		Attributes: attrDTOs,
+		PriceRange: priceRange,
+	}
+
+	s.setJSONCache(ctx, cacheKeyFilters, resp, catalogCacheTTL)
+	return resp, nil
+}
+
+func (s *productService) GetNewArrivals(ctx context.Context, limit int) ([]dto.ProductResponse, error) {
+	if limit <= 0 {
+		limit = 12
+	}
+	if limit == 12 {
+		if cached, ok := s.getJSONCache(ctx, cacheKeyNewArrivals); ok {
+			var items []dto.ProductResponse
+			if err := json.Unmarshal(cached, &items); err == nil {
+				return items, nil
+			}
+		}
+	}
+
+	items, err := s.repo.GetNewArrivals(ctx, limit)
+	if err != nil {
+		return nil, err
+	}
+	if limit == 12 {
+		s.setJSONCache(ctx, cacheKeyNewArrivals, items, catalogCacheTTL)
+	}
+	return items, nil
+}
+
+func (s *productService) GetBestSellers(ctx context.Context, limit int) ([]dto.ProductResponse, error) {
+	if limit <= 0 {
+		limit = 12
+	}
+	if limit == 12 {
+		if cached, ok := s.getJSONCache(ctx, cacheKeyBestSellers); ok {
+			var items []dto.ProductResponse
+			if err := json.Unmarshal(cached, &items); err == nil {
+				return items, nil
+			}
+		}
+	}
+
+	items, err := s.repo.GetBestSellers(ctx, limit)
+	if err != nil {
+		return nil, err
+	}
+	if limit == 12 {
+		s.setJSONCache(ctx, cacheKeyBestSellers, items, catalogCacheTTL)
+	}
+	return items, nil
+}
+
+// ==========================================
+// UPDATES, STATUS, STOCK & DELETES
+// ==========================================
+
+func (s *productService) UpdateProduct(ctx context.Context, productID, actorID uuid.UUID, isAdmin bool, req *dto.UpdateProductRequest) (*dto.ProductResponse, error) {
+	existing, err := s.repo.GetProductModelByUUID(ctx, productID)
+	if err != nil {
+		return nil, err
+	}
+	if !isAdmin && existing.CreatedBy != actorID {
+		return nil, ErrForbiddenAction
+	}
+
+	updates := make(map[string]any)
+	if req.Name != nil {
+		updates["name"] = strings.TrimSpace(*req.Name)
+	}
+	if req.BrandID != nil {
+		updates["brand_id"] = *req.BrandID
+	}
+	if req.CategoryID != nil {
+		updates["category_id"] = *req.CategoryID
+	}
+	if req.ShortDescription != nil {
+		updates["short_description"] = strings.TrimSpace(*req.ShortDescription)
+	}
+	if req.Description != nil {
+		updates["description"] = strings.TrimSpace(*req.Description)
+	}
+	if req.Currency != nil {
+		updates["currency"] = strings.ToUpper(strings.TrimSpace(*req.Currency))
+	}
+	if req.Status != nil {
+		updates["status"] = normalizeProductStatus(*req.Status)
+	}
+	if req.IsReturnable != nil {
+		updates["is_returnable"] = *req.IsReturnable
+	}
+	if req.IsCodAvailable != nil {
+		updates["is_cod_available"] = *req.IsCodAvailable
+	}
+
+	if len(updates) > 0 {
+		if err := s.repo.UpdateProductFields(ctx, productID, updates); err != nil {
+			return nil, err
+		}
+		s.InvalidateProductCache(ctx, productID)
+		s.InvalidateCatalogCaches(ctx)
+	}
+
+	return s.repo.GetProductByUUID(ctx, productID)
+}
+
+func (s *productService) UpdateProductStatus(ctx context.Context, productID, actorID uuid.UUID, isAdmin bool, status string) error {
+	existing, err := s.repo.GetProductModelByUUID(ctx, productID)
+	if err != nil {
+		return err
+	}
+	if !isAdmin && existing.CreatedBy != actorID {
+		return ErrForbiddenAction
+	}
+
+	if err := s.repo.UpdateProductFields(ctx, productID, map[string]any{
+		"status": normalizeProductStatus(status),
+	}); err != nil {
+		return err
+	}
+
+	s.InvalidateProductCache(ctx, productID)
+	s.InvalidateCatalogCaches(ctx)
+	return nil
+}
+
+func (s *productService) DeleteProduct(ctx context.Context, productID, actorID uuid.UUID, isAdmin bool) error {
+	existing, err := s.repo.GetProductModelByUUID(ctx, productID)
+	if err != nil {
+		return err
+	}
+	if !isAdmin && existing.CreatedBy != actorID {
+		return ErrForbiddenAction
+	}
+
+	publicIDs, err := s.repo.DeleteProduct(ctx, productID)
+	if err != nil {
+		return err
+	}
+
+	s.InvalidateProductCache(ctx, productID)
+	s.InvalidateCatalogCaches(ctx)
+	s.cleanupCloudinaryAsync(publicIDs)
+	return nil
+}
+
+func (s *productService) AddVariant(ctx context.Context, productID uuid.UUID, input dto.CreateVariantInput, files []*multipart.FileHeader) (*models.ProductVariant, error) {
+	if _, err := s.repo.GetProductModelByUUID(ctx, productID); err != nil {
+		return nil, err
+	}
+
+	uploadedMap, publicIDs, err := s.uploadAllVariantImages(ctx, map[int][]*multipart.FileHeader{0: files})
+	if err != nil {
+		s.cleanupCloudinaryAsync(publicIDs)
+		return nil, err
+	}
+
+	variantID := uuid.New()
+	imgs := uploadedMap[0]
+	for i := range imgs {
+		imgs[i].VariantID = variantID
+		imgs[i].IsPrimary = i == input.PrimaryIndex
+	}
+
+	attrIDs := make([]uuid.UUID, 0, len(input.AttributeValueIDs))
+	for _, raw := range input.AttributeValueIDs {
+		parsed, err := uuid.Parse(raw)
+		if err != nil {
+			s.cleanupCloudinaryAsync(publicIDs)
+			return nil, fmt.Errorf("invalid attribute_value_id %q", raw)
+		}
+		attrIDs = append(attrIDs, parsed)
+	}
+
+	variant := &models.ProductVariant{
+		ID:              variantID,
+		ProductID:       productID,
+		Sku:             strings.ToUpper(strings.TrimSpace(input.SKU)),
+		Price:           dto.RupeesToMinorUnits(input.Price),
+		DiscountPercent: input.DiscountPercent,
+		IsDefault:       input.IsDefault,
+		Stock:           input.Stock,
+		Status:          normalizeProductStatus(input.Status),
+		WeightGrams:     input.WeightGrams,
+		HSNCode:         strings.TrimSpace(input.HSNCode),
+		TaxRatePercent:  input.TaxRatePercent,
+		Slug:            generateUniqueSlug(input.SKU),
+		Images:          imgs,
+	}
+
+	if err := s.repo.AddVariant(ctx, variant, attrIDs); err != nil {
+		s.cleanupCloudinaryAsync(publicIDs)
+		return nil, err
+	}
+
+	s.InvalidateProductCache(ctx, productID)
+	s.InvalidateCatalogCaches(ctx)
+	return variant, nil
+}
+
+func (s *productService) UpdateVariant(ctx context.Context, variantID uuid.UUID, req *dto.UpdateVariantRequest) error {
+	updates := make(map[string]any)
+	if req.SKU != nil {
+		updates["sku"] = strings.ToUpper(strings.TrimSpace(*req.SKU))
+	}
+	if req.Price != nil {
+		updates["price"] = dto.RupeesToMinorUnits(*req.Price)
+	}
+	if req.Stock != nil {
+		updates["stock"] = *req.Stock
+	}
+	if req.DiscountPercent != nil {
+		updates["discount_percent"] = *req.DiscountPercent
+	}
+	if req.IsDefault != nil {
+		updates["is_default"] = *req.IsDefault
+	}
+	if req.Status != nil {
+		updates["status"] = normalizeProductStatus(*req.Status)
+	}
+	if req.WeightGrams != nil {
+		updates["weight_grams"] = *req.WeightGrams
+	}
+	if req.HSNCode != nil {
+		updates["hsn_code"] = strings.TrimSpace(*req.HSNCode)
+	}
+	if req.TaxRatePercent != nil {
+		updates["tax_rate_percent"] = *req.TaxRatePercent
+	}
+
+	if len(updates) == 0 {
+		return nil
+	}
+
+	productID, err := s.repo.UpdateVariantFields(ctx, variantID, updates)
+	if err != nil {
+		return err
+	}
+
+	s.InvalidateProductCache(ctx, productID)
+	s.InvalidateCatalogCaches(ctx)
+	return nil
+}
+
+func (s *productService) DeleteVariant(ctx context.Context, variantID uuid.UUID) error {
+	productID, publicIDs, err := s.repo.DeleteVariant(ctx, variantID)
+	if err != nil {
+		return err
+	}
+	s.InvalidateProductCache(ctx, productID)
+	s.InvalidateCatalogCaches(ctx)
+	s.cleanupCloudinaryAsync(publicIDs)
+	return nil
+}
+
+func (s *productService) AdjustVariantStock(ctx context.Context, variantID uuid.UUID, req *dto.AdjustStockRequest) (int, error) {
+	if req.Delta == nil && req.NewStock == nil {
+		return 0, errors.New("provide either delta or new_stock")
+	}
+	nextStock, productID, err := s.repo.AdjustVariantStock(ctx, variantID, req.Delta, req.NewStock)
+	if err != nil {
+		return 0, err
+	}
+	s.InvalidateProductCache(ctx, productID)
+	return nextStock, nil
+}
+
+func (s *productService) ReorderImages(ctx context.Context, req dto.ReorderProductImagesRequest) error {
+	if err := s.repo.ReorderProductImages(ctx, req); err != nil {
+		return err
+	}
+	if pid, err := uuid.Parse(req.ProductID); err == nil {
+		s.InvalidateProductCache(ctx, pid)
+	}
+	return nil
+}
+
+func (s *productService) DeleteImage(ctx context.Context, imageID uuid.UUID) error {
+	publicID, productID, err := s.repo.DeleteProductImage(ctx, imageID)
+	if err != nil {
+		return err
+	}
+	if productID != uuid.Nil {
+		s.InvalidateProductCache(ctx, productID)
+	}
+	if publicID != "" {
+		s.cleanupCloudinaryAsync([]string{publicID})
+	}
+	return nil
+}
+
+// ==========================================
+// CACHE & MEDIA HELPERS
+// ==========================================
+
+func (s *productService) InvalidateProductCache(ctx context.Context, productID uuid.UUID) {
+	if s.redis == nil || productID == uuid.Nil {
+		return
+	}
+	if err := s.redis.Del(ctx, cacheKeyProductPrefix+productID.String()).Err(); err != nil {
+		log.Printf("[CACHE] failed to delete product key %s: %v", productID, err)
+	}
+}
+
+func (s *productService) InvalidateCatalogCaches(ctx context.Context) {
+	if s.redis == nil {
+		return
+	}
+	_ = s.redis.Del(ctx, cacheKeyFilters, cacheKeyNewArrivals, cacheKeyBestSellers).Err()
+}
+
+func (s *productService) getJSONCache(ctx context.Context, key string) ([]byte, bool) {
+	if s.redis == nil {
+		return nil, false
+	}
+	val, err := s.redis.Get(ctx, key).Bytes()
+	if err != nil || len(val) == 0 {
+		return nil, false
+	}
+	return val, true
+}
+
+func (s *productService) setJSONCache(ctx context.Context, key string, data any, ttl time.Duration) {
+	if s.redis == nil {
+		return
+	}
+	bytes, err := json.Marshal(data)
+	if err != nil {
+		return
+	}
+	_ = s.redis.Set(ctx, key, bytes, ttl).Err()
+}
+
+func (s *productService) uploadAllVariantImages(
+	ctx context.Context,
+	variantFiles map[int][]*multipart.FileHeader,
+) (map[int][]models.ProductImage, []string, error) {
+	type uploadJob struct {
+		variantIdx int
+		sortOrder  int
+		file       *multipart.FileHeader
+	}
+
+	var jobs []uploadJob
+	for vIdx, files := range variantFiles {
+		for sortIdx, fh := range files {
+			jobs = append(jobs, uploadJob{variantIdx: vIdx, sortOrder: sortIdx, file: fh})
+		}
+	}
+
+	resultMap := make(map[int][]models.ProductImage)
+	if len(jobs) == 0 {
+		return resultMap, nil, nil
+	}
+
+	var (
+		mu        sync.Mutex
+		wg        sync.WaitGroup
+		sem       = make(chan struct{}, maxUploadConcur)
+		firstErr  error
+		publicIDs []string
+	)
+
+	for vIdx, files := range variantFiles {
+		resultMap[vIdx] = make([]models.ProductImage, len(files))
+	}
+
+	for _, job := range jobs {
+		wg.Add(1)
+		sem <- struct{}{}
+
+		go func(j uploadJob) {
+			defer wg.Done()
+			defer func() { <-sem }()
+
+			url, pubID, err := uploadVariantFile(ctx, j.file)
+			mu.Lock()
+			defer mu.Unlock()
+
+			if err != nil {
+				if firstErr == nil {
+					firstErr = fmt.Errorf("variant #%d image upload failed: %w", j.variantIdx+1, err)
+				}
+				return
+			}
+
+			publicIDs = append(publicIDs, pubID)
+			resultMap[j.variantIdx][j.sortOrder] = models.ProductImage{
+				ImageURL:  url,
+				PublicID:  pubID,
+				SortOrder: j.sortOrder,
+			}
+		}(job)
+	}
+
+	wg.Wait()
+	if firstErr != nil {
+		return nil, publicIDs, firstErr
+	}
+	return resultMap, publicIDs, nil
+}
+
+func uploadVariantFile(ctx context.Context, fh *multipart.FileHeader) (string, string, error) {
+	res, err := utils.UploadFileToCloudinaryWithContext(ctx, fh, "products")
+	if err != nil {
+		return "", "", err
+	}
+	return res.ImageUrl, res.Public_Id, nil
+}
+
+func (s *productService) cleanupCloudinaryAsync(publicIDs []string) {
+	if len(publicIDs) == 0 {
+		return
+	}
+	go func(ids []string) {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		for _, pid := range ids {
+			if pid == "" {
+				continue
+			}
+			if err := utils.DeleteFileFromCloudinaryWithContext(ctx, pid); err != nil {
+				log.Printf("[CLOUDINARY] failed to delete orphan asset %s: %v", pid, err)
+			}
+		}
+	}(publicIDs)
+}
+
+func normalizeProductStatus(raw string) models.ProductStatus {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "published", "active":
+		return models.ProductActive
+	case "inactive":
+		return models.ProductInactive
+	case "archived":
+		return models.ProductArchived
+	default:
+		return models.ProductDraft
+	}
+}
+
+func generateUniqueSlug(input string) string {
+	base := strings.ToLower(strings.TrimSpace(input))
+	base = slugNonAlphaRegex.ReplaceAllString(base, "-")
+	base = strings.Trim(base, "-")
+	if len(base) > 90 {
+		base = strings.TrimRight(base[:90], "-")
+	}
+	if base == "" {
+		base = "item"
+	}
+	return fmt.Sprintf("%s-%s", base, uuid.NewString()[:8])
 }

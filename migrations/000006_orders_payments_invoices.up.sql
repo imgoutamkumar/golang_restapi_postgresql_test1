@@ -29,10 +29,11 @@ DROP TRIGGER IF EXISTS coupons_updated_at ON coupons;
 CREATE TRIGGER coupons_updated_at
     BEFORE UPDATE ON coupons FOR EACH ROW EXECUTE FUNCTION set_updated_at();
 
--- 2. Orders (exact match for models.Order; all money in BIGINT paise)
+-- 2. Orders (exact 1:1 match for models.Order; all money in BIGINT paise)
 CREATE TABLE IF NOT EXISTS orders (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     user_id UUID NOT NULL,
+    address_id UUID,
     order_number VARCHAR(30) NOT NULL UNIQUE,
     razorpay_order_id VARCHAR(100),
     status VARCHAR(20) NOT NULL DEFAULT 'pending',
@@ -47,16 +48,18 @@ CREATE TABLE IF NOT EXISTS orders (
     coupon_code VARCHAR(50),
     shipping_address JSONB,
     billing_address JSONB,
-    expires_at TIMESTAMPTZ,                        -- Unpaid prepaid order expiry window
+    expires_at TIMESTAMPTZ,
     cancellation_reason TEXT,
     cancelled_at TIMESTAMPTZ,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     deleted_at TIMESTAMPTZ,
-    CONSTRAINT fk_orders_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE RESTRICT
+    CONSTRAINT fk_orders_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE RESTRICT,
+    CONSTRAINT fk_orders_address FOREIGN KEY (address_id) REFERENCES addresses(id) ON DELETE SET NULL
 );
 
 CREATE INDEX IF NOT EXISTS idx_orders_user_id ON orders (user_id);
+CREATE INDEX IF NOT EXISTS idx_orders_address_id ON orders (address_id);
 CREATE INDEX IF NOT EXISTS idx_orders_razorpay_order_id ON orders (razorpay_order_id);
 CREATE INDEX IF NOT EXISTS idx_orders_status ON orders (status);
 CREATE INDEX IF NOT EXISTS idx_orders_payment_status ON orders (payment_status);
@@ -109,7 +112,7 @@ CREATE TABLE IF NOT EXISTS coupon_usages (
 
 CREATE INDEX IF NOT EXISTS idx_coupon_usages_user_coupon ON coupon_usages (user_id, coupon_id);
 
--- 5. Payments (exact match for models.Payment + optional defaulted currency/provider/paid_at)
+-- 5. Payments (exact match for models.Payment)
 CREATE TABLE IF NOT EXISTS payments (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     user_id UUID NOT NULL,
@@ -151,7 +154,7 @@ CREATE TABLE IF NOT EXISTS invoices (
     CONSTRAINT fk_invoices_order FOREIGN KEY (order_id) REFERENCES orders(id) ON DELETE RESTRICT
 );
 
--- 7. Inventory reservations (tracks exact warehouse hold per item for expiry worker)
+-- 7. Inventory reservations
 CREATE TABLE IF NOT EXISTS inventory_reservations (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     order_id UUID NOT NULL,

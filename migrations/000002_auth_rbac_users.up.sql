@@ -1,3 +1,14 @@
+-- 0. Extensions & shared updated_at trigger function
+CREATE EXTENSION IF NOT EXISTS pgcrypto;
+
+CREATE OR REPLACE FUNCTION set_updated_at()
+RETURNS TRIGGER AS $$
+BEGIN
+    NEW.updated_at = now();
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
 -- 1. RBAC
 CREATE TABLE IF NOT EXISTS roles (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -28,10 +39,10 @@ CREATE TABLE IF NOT EXISTS role_permissions (
 
 CREATE INDEX IF NOT EXISTS idx_role_permissions_permission_id ON role_permissions (permission_id);
 
--- 2. Users (matches models.User + safe defaulted/nullable verification & security fields)
+-- 2. Users (1:1 aligned with updated models.User)
 CREATE TABLE IF NOT EXISTS users (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    fullname VARCHAR(50) NOT NULL,
+    fullname VARCHAR(100) NOT NULL,
     username VARCHAR(50) NOT NULL,
     gender VARCHAR(20) NOT NULL,
     date_of_birth DATE,
@@ -59,7 +70,11 @@ CREATE UNIQUE INDEX IF NOT EXISTS ux_users_email
     ON users (LOWER(email)) WHERE deleted_at IS NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS ux_users_phone
     ON users (phone) WHERE phone IS NOT NULL AND phone <> '' AND deleted_at IS NULL;
+
 CREATE INDEX IF NOT EXISTS idx_users_role_id ON users (role_id);
+CREATE INDEX IF NOT EXISTS idx_users_email_verified ON users (email_verified) WHERE deleted_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_users_phone_verified ON users (phone_verified) WHERE deleted_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_users_is_active ON users (is_active) WHERE deleted_at IS NULL;
 CREATE INDEX IF NOT EXISTS idx_users_created_at ON users (created_at);
 CREATE INDEX IF NOT EXISTS idx_users_deleted_at ON users (deleted_at);
 
@@ -67,7 +82,7 @@ DROP TRIGGER IF EXISTS users_updated_at ON users;
 CREATE TRIGGER users_updated_at
     BEFORE UPDATE ON users FOR EACH ROW EXECUTE FUNCTION set_updated_at();
 
--- 3. Addresses (exact match for models.Address -> address_line1 / address_line2)
+-- 3. Addresses (exact match for models.Address)
 CREATE TABLE IF NOT EXISTS addresses (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     user_id UUID NOT NULL,
@@ -103,7 +118,7 @@ DROP TRIGGER IF EXISTS addresses_updated_at ON addresses;
 CREATE TRIGGER addresses_updated_at
     BEFORE UPDATE ON addresses FOR EACH ROW EXECUTE FUNCTION set_updated_at();
 
--- 4. Password resets (exact match for models.PasswordReset -> password_resets)
+-- 4. Password resets (exact match for models.PasswordReset)
 CREATE TABLE IF NOT EXISTS password_resets (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     user_id UUID NOT NULL,
@@ -120,7 +135,7 @@ CREATE INDEX IF NOT EXISTS idx_password_resets_expires_at ON password_resets (ex
 CREATE INDEX IF NOT EXISTS idx_password_resets_user_active
     ON password_resets (user_id, expires_at DESC) WHERE locked_at IS NULL;
 
--- 5. Universal OTP verifications (phone/email verify, COD confirm, delivery POD, warehouse handover)
+-- 5. Universal OTP verifications
 CREATE TABLE IF NOT EXISTS otp_verifications (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     user_id UUID,
@@ -129,10 +144,10 @@ CREATE TABLE IF NOT EXISTS otp_verifications (
         'phone_signup', 'phone_login', 'phone_verify', 'email_verify',
         'cod_confirm', 'delivery_pod', 'warehouse_handover', 'password_reset'
     )),
-    target_hash VARCHAR(64) NOT NULL,       -- HMAC-SHA256 blind index of phone/email
-    target_masked VARCHAR(100) NOT NULL,    -- e.g. '+91XXXXXX4321' or 'g***@gmail.com'
-    otp_hash VARCHAR(255) NOT NULL,         -- Never store plaintext OTP
-    reference_type VARCHAR(40),             -- 'order', 'shipment', 'pickup_manifest'
+    target_hash VARCHAR(64) NOT NULL,
+    target_masked VARCHAR(100) NOT NULL,
+    otp_hash VARCHAR(255) NOT NULL,
+    reference_type VARCHAR(40),
     reference_id UUID,
     attempt_count INT NOT NULL DEFAULT 0 CHECK (attempt_count >= 0),
     max_attempts INT NOT NULL DEFAULT 5 CHECK (max_attempts > 0),
@@ -179,7 +194,7 @@ CREATE TABLE IF NOT EXISTS user_mfa_devices (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     user_id UUID NOT NULL,
     method VARCHAR(20) NOT NULL DEFAULT 'totp' CHECK (method IN ('totp')),
-    secret_encrypted TEXT NOT NULL,         -- AES-256-GCM ciphertext
+    secret_encrypted TEXT NOT NULL,
     recovery_codes_hashes JSONB NOT NULL DEFAULT '[]'::jsonb,
     is_enabled BOOLEAN NOT NULL DEFAULT false,
     verified_at TIMESTAMPTZ,

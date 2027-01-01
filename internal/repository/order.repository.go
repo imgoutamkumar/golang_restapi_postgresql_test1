@@ -4,6 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
+	"strings"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/goutamkumar/golang_restapi_postgresql_test1/internal/models"
@@ -15,7 +18,15 @@ var (
 	ErrOrderNotFound     = errors.New("order not found")
 	ErrOrderAlreadyPaid  = errors.New("order is already paid")
 	ErrOrderUnauthorized = errors.New("order does not belong to user")
+	ErrCouponInvalid     = errors.New("coupon code is invalid or expired")
 )
+
+type OrderQueryFilter struct {
+	Status string
+	Search string
+	Page   int
+	Limit  int
+}
 
 type OrderRepository interface {
 	GetAddressByIDForUser(ctx context.Context, addressID, userID uuid.UUID) (*models.Address, error)
@@ -38,6 +49,24 @@ type OrderRepository interface {
 		userID uuid.UUID,
 		razorpayOrderID, razorpayPaymentID string,
 	) (*models.Order, error)
+
+	// User & Admin Order Queries + Lifecycle
+	GetOrdersByUserID(ctx context.Context, userID uuid.UUID, filter OrderQueryFilter) ([]models.Order, int64, error)
+	GetOrderByID(ctx context.Context, orderID uuid.UUID) (*models.Order, error)
+	GetAllOrdersForAdmin(ctx context.Context, filter OrderQueryFilter) ([]models.Order, int64, error)
+	UpdateOrderStatus(
+		ctx context.Context,
+		orderID uuid.UUID,
+		nextStatus models.OrderStatus,
+		actorID *uuid.UUID,
+		source models.OrderStatusSource,
+		reason string,
+	) error
+	GetOrderStatusHistory(ctx context.Context, orderID uuid.UUID) ([]models.OrderStatusHistory, error)
+
+	// Coupon Validation & Recording
+	ValidateCouponForUser(ctx context.Context, userID uuid.UUID, code string, orderTotalPaise int64) (*models.Coupon, int64, error)
+	RecordCouponUsageTx(tx *gorm.DB, couponID, userID, orderID uuid.UUID, discountPaise int64) error
 }
 
 type orderRepository struct {
@@ -58,11 +87,6 @@ func (r *orderRepository) GetAddressByIDForUser(ctx context.Context, addressID, 
 	return &addr, nil
 }
 
-// CreateOrderWithReservation atomically:
-// 1. Saves Order + OrderItems
-// 2. Allocates nearest warehouse(s) & reserves WarehouseInventory (with ledger entries)
-// 3. Creates pending Shipment + ShipmentItem rows
-// 4. Syncs aggregate ProductVariant.Stock cache
 func (r *orderRepository) CreateOrderWithReservation(
 	ctx context.Context,
 	order *models.Order,
@@ -76,11 +100,18 @@ func (r *orderRepository) CreateOrderWithReservation(
 			return fmt.Errorf("create order: %w", err)
 		}
 
-		// 2. Prepare items for nearest-warehouse allocation
+		// 2. Record initial OrderStatusHistory
+		if err := appendOrderHistoryTx(tx, order.ID, nil, string(order.Status), &order.UserID, models.StatusSourceUser, "Order placed"); err != nil {
+			return err
+		}
+
+		// 3. Allocate nearest warehouse(s) & reserve WarehouseInventory
 		allocItems := make([]AllocationRequestItem, 0, len(order.OrderItems))
 		orderItemByID := make(map[uuid.UUID]models.OrderItem, len(order.OrderItems))
+		variantIDs := make([]uuid.UUID, 0, len(order.OrderItems))
 		for _, oi := range order.OrderItems {
 			orderItemByID[oi.ID] = oi
+			variantIDs = append(variantIDs, oi.VariantID)
 			allocItems = append(allocItems, AllocationRequestItem{
 				OrderItemID: oi.ID,
 				VariantID:   oi.VariantID,
@@ -93,11 +124,7 @@ func (r *orderRepository) CreateOrderWithReservation(
 			return err
 		}
 
-		// 3. Pre-create pending Shipment & ShipmentItem rows per allocated warehouse
-		variantIDs := make([]uuid.UUID, 0, len(order.OrderItems))
-		for _, oi := range order.OrderItems {
-			variantIDs = append(variantIDs, oi.VariantID)
-		}
+		// 4. Pre-create pending Shipment & ShipmentItem rows per allocated warehouse
 		var variants []models.ProductVariant
 		if err := tx.Where("id IN ?", variantIDs).Find(&variants).Error; err != nil {
 			return fmt.Errorf("load variants: %w", err)
@@ -159,25 +186,24 @@ func (r *orderRepository) CreateOrderWithReservation(
 			}
 
 			for _, ai := range alloc.Items {
-				si := models.ShipmentItem{
+				if err := tx.Create(&models.ShipmentItem{
 					ShipmentID:  shipment.ID,
 					OrderItemID: ai.OrderItemID,
 					Quantity:    ai.Quantity,
-				}
-				if err := tx.Create(&si).Error; err != nil {
+				}).Error; err != nil {
 					return fmt.Errorf("create shipment item: %w", err)
 				}
 			}
 		}
 
-		// 4. Sync aggregate ProductVariant.Stock cache
+		// 5. Sync aggregate ProductVariant.Stock cache
 		for _, vID := range variantIDs {
 			if err := syncVariantAggregateStockTx(tx, vID); err != nil {
 				return err
 			}
 		}
 
-		// 5. For COD orders, clear cart items immediately
+		// 6. Clear cart immediately for COD orders
 		if clearCartImmediately {
 			if err := clearUserCartItemsTx(tx, order.UserID); err != nil {
 				return err
@@ -223,12 +249,17 @@ func (r *orderRepository) CancelPendingOrderAndRelease(
 			return err
 		}
 
+		fromStatus := string(order.Status)
 		if err := tx.Model(&order).Update("status", models.OrderCancelled).Error; err != nil {
 			return err
 		}
-		return tx.Model(&models.Shipment{}).
+		if err := tx.Model(&models.Shipment{}).
 			Where("order_id = ? AND status = ?", orderID, models.ShipmentPending).
-			Update("status", models.ShipmentCancelled).Error
+			Update("status", models.ShipmentCancelled).Error; err != nil {
+			return err
+		}
+
+		return appendOrderHistoryTx(tx, order.ID, &fromStatus, string(models.OrderCancelled), nil, models.StatusSourceSystem, reason)
 	})
 	if err != nil {
 		return err
@@ -265,19 +296,22 @@ func (r *orderRepository) ConfirmPaymentTransaction(
 		if order.UserID != userID {
 			return ErrOrderUnauthorized
 		}
-
 		if order.Status == models.OrderPaid {
 			return ErrOrderAlreadyPaid
 		}
-
 		if order.Status != models.OrderPending {
 			return fmt.Errorf("cannot confirm payment for order in status %s", order.Status)
 		}
 
+		fromStatus := string(order.Status)
 		if err := tx.Model(&order).Update("status", models.OrderPaid).Error; err != nil {
 			return err
 		}
 		order.Status = models.OrderPaid
+
+		if err := appendOrderHistoryTx(tx, order.ID, &fromStatus, string(models.OrderPaid), &userID, models.StatusSourceUser, "Razorpay payment captured"); err != nil {
+			return err
+		}
 
 		payment := models.Payment{
 			UserID:            order.UserID,
@@ -300,7 +334,240 @@ func (r *orderRepository) ConfirmPaymentTransaction(
 	return &order, nil
 }
 
+// ==========================================
+// USER & ADMIN ORDER QUERIES + AUDIT TRAIL
+// ==========================================
+
+func (r *orderRepository) GetOrdersByUserID(ctx context.Context, userID uuid.UUID, filter OrderQueryFilter) ([]models.Order, int64, error) {
+	page, limit := normalizeOrderPagination(filter.Page, filter.Limit)
+	query := r.db.WithContext(ctx).Model(&models.Order{}).Where("user_id = ?", userID)
+
+	if st := strings.TrimSpace(filter.Status); st != "" && !strings.EqualFold(st, "all") {
+		query = query.Where("status = ?", strings.ToLower(st))
+	}
+
+	var total int64
+	if err := query.Count(&total).Error; err != nil {
+		return nil, 0, err
+	}
+	if total == 0 {
+		return []models.Order{}, 0, nil
+	}
+
+	var orders []models.Order
+	err := query.
+		Preload("OrderItems.Variant.Product").
+		Preload("OrderItems.Variant.Images", func(db *gorm.DB) *gorm.DB {
+			return db.Where("deleted_at IS NULL").Order("is_primary DESC, sort_order ASC")
+		}).
+		Order("created_at DESC").
+		Limit(limit).
+		Offset((page - 1) * limit).
+		Find(&orders).Error
+
+	return orders, total, err
+}
+
+func (r *orderRepository) GetOrderByID(ctx context.Context, orderID uuid.UUID) (*models.Order, error) {
+	var order models.Order
+	err := r.db.WithContext(ctx).
+		Preload("OrderItems.Variant.Product").
+		Preload("OrderItems.Variant.Images", func(db *gorm.DB) *gorm.DB {
+			return db.Where("deleted_at IS NULL").Order("is_primary DESC, sort_order ASC")
+		}).
+		First(&order, "id = ?", orderID).Error
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, ErrOrderNotFound
+		}
+		return nil, err
+	}
+	return &order, nil
+}
+
+func (r *orderRepository) GetAllOrdersForAdmin(ctx context.Context, filter OrderQueryFilter) ([]models.Order, int64, error) {
+	page, limit := normalizeOrderPagination(filter.Page, filter.Limit)
+	query := r.db.WithContext(ctx).Model(&models.Order{})
+
+	if st := strings.TrimSpace(filter.Status); st != "" && !strings.EqualFold(st, "all") {
+		query = query.Where("orders.status = ?", strings.ToLower(st))
+	}
+	if s := strings.TrimSpace(filter.Search); s != "" {
+		pattern := "%" + s + "%"
+		query = query.
+			Joins("LEFT JOIN users u ON u.id = orders.user_id").
+			Where("CAST(orders.id AS TEXT) ILIKE ? OR u.fullname ILIKE ? OR u.email ILIKE ?", pattern, pattern, pattern)
+	}
+
+	var total int64
+	if err := query.Count(&total).Error; err != nil {
+		return nil, 0, err
+	}
+	if total == 0 {
+		return []models.Order{}, 0, nil
+	}
+
+	var orders []models.Order
+	err := query.
+		Preload("OrderItems.Variant.Product").
+		Order("orders.created_at DESC").
+		Limit(limit).
+		Offset((page - 1) * limit).
+		Find(&orders).Error
+
+	return orders, total, err
+}
+
+func (r *orderRepository) UpdateOrderStatus(
+	ctx context.Context,
+	orderID uuid.UUID,
+	nextStatus models.OrderStatus,
+	actorID *uuid.UUID,
+	source models.OrderStatusSource,
+	reason string,
+) error {
+	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var order models.Order
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+			First(&order, "id = ?", orderID).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return ErrOrderNotFound
+			}
+			return err
+		}
+
+		fromStatus := string(order.Status)
+		if fromStatus == string(nextStatus) {
+			return nil
+		}
+
+		if err := tx.Model(&order).Update("status", nextStatus).Error; err != nil {
+			return err
+		}
+		return appendOrderHistoryTx(tx, order.ID, &fromStatus, string(nextStatus), actorID, source, reason)
+	})
+}
+
+func (r *orderRepository) GetOrderStatusHistory(ctx context.Context, orderID uuid.UUID) ([]models.OrderStatusHistory, error) {
+	var history []models.OrderStatusHistory
+	err := r.db.WithContext(ctx).
+		Where("order_id = ?", orderID).
+		Order("created_at ASC").
+		Find(&history).Error
+	return history, err
+}
+
+// ==========================================
+// COUPON VALIDATION & USAGE TRACKING
+// ==========================================
+
+func (r *orderRepository) ValidateCouponForUser(ctx context.Context, userID uuid.UUID, code string, orderTotalPaise int64) (*models.Coupon, int64, error) {
+	cleanCode := strings.ToUpper(strings.TrimSpace(code))
+	var coupon models.Coupon
+	if err := r.db.WithContext(ctx).
+		Where("UPPER(code) = ? AND is_active = ? AND deleted_at IS NULL", cleanCode, true).
+		First(&coupon).Error; err != nil {
+		return nil, 0, ErrCouponInvalid
+	}
+
+	now := time.Now()
+	if coupon.StartsAt != nil && now.Before(*coupon.StartsAt) {
+		return nil, 0, errors.New("this coupon is not active yet")
+	}
+	if coupon.ExpiresAt != nil && now.After(*coupon.ExpiresAt) {
+		return nil, 0, errors.New("this coupon has expired")
+	}
+	if coupon.UsageLimit != nil && coupon.UsedCount >= *coupon.UsageLimit {
+		return nil, 0, errors.New("coupon usage limit has been reached")
+	}
+	if orderTotalPaise < coupon.MinOrderValue {
+		return nil, 0, fmt.Errorf("minimum order value of ₹%.0f required", float64(coupon.MinOrderValue)/100.0)
+	}
+
+	var userUses int64
+	if err := r.db.WithContext(ctx).Model(&models.CouponUsage{}).
+		Where("coupon_id = ? AND user_id = ?", coupon.ID, userID).
+		Count(&userUses).Error; err != nil {
+		return nil, 0, err
+	}
+	if int(userUses) >= coupon.PerUserLimit {
+		return nil, 0, errors.New("you have already used this coupon")
+	}
+
+	var discountPaise int64
+	switch coupon.DiscountType {
+	case models.CouponDiscountPercent:
+		discountPaise = int64(math.Round(float64(orderTotalPaise) * coupon.DiscountPercent / 100.0))
+		if coupon.MaxDiscount != nil && discountPaise > *coupon.MaxDiscount {
+			discountPaise = *coupon.MaxDiscount
+		}
+	case models.CouponDiscountFlat:
+		discountPaise = coupon.DiscountAmount
+	}
+
+	if discountPaise > orderTotalPaise {
+		discountPaise = orderTotalPaise
+	}
+	return &coupon, discountPaise, nil
+}
+
+func (r *orderRepository) RecordCouponUsageTx(tx *gorm.DB, couponID, userID, orderID uuid.UUID, discountPaise int64) error {
+	res := tx.Model(&models.Coupon{}).
+		Where("id = ? AND (usage_limit IS NULL OR used_count < usage_limit)", couponID).
+		Update("used_count", gorm.Expr("used_count + 1"))
+	if res.Error != nil {
+		return res.Error
+	}
+	if res.RowsAffected == 0 {
+		return errors.New("coupon usage limit exceeded")
+	}
+
+	return tx.Create(&models.CouponUsage{
+		CouponID:        couponID,
+		UserID:          userID,
+		OrderID:         orderID,
+		DiscountApplied: discountPaise,
+	}).Error
+}
+
 // --- Helpers ---
+
+func appendOrderHistoryTx(
+	tx *gorm.DB,
+	orderID uuid.UUID,
+	fromStatus *string,
+	toStatus string,
+	actorID *uuid.UUID,
+	source models.OrderStatusSource,
+	reason string,
+) error {
+	var reasonPtr *string
+	if strings.TrimSpace(reason) != "" {
+		r := strings.TrimSpace(reason)
+		reasonPtr = &r
+	}
+	return tx.Create(&models.OrderStatusHistory{
+		OrderID:    orderID,
+		FromStatus: fromStatus,
+		ToStatus:   toStatus,
+		ChangedBy:  actorID,
+		Source:     source,
+		Reason:     reasonPtr,
+	}).Error
+}
+
+func normalizeOrderPagination(page, limit int) (int, int) {
+	if page <= 0 {
+		page = 1
+	}
+	if limit <= 0 {
+		limit = 12
+	}
+	if limit > 100 {
+		limit = 100
+	}
+	return page, limit
+}
 
 func clearUserCartItemsTx(tx *gorm.DB, userID uuid.UUID) error {
 	var cart models.Cart
@@ -320,6 +587,9 @@ func syncVariantAggregateStockTx(tx *gorm.DB, variantID uuid.UUID) error {
 		Where("variant_id = ?", variantID).
 		Scan(&available).Error; err != nil {
 		return err
+	}
+	if available < 0 {
+		available = 0
 	}
 	return tx.Model(&models.ProductVariant{}).
 		Where("id = ?", variantID).
