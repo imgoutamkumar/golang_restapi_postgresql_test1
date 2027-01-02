@@ -50,20 +50,20 @@ func AuthMiddleware() gin.HandlerFunc {
 func IsAuthorized(requiredRole string) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		claimsAny, exists := c.Get("claims")
-		// Roles, exists := c.Get("roles")
 		if !exists {
 			utils.ResponseError(c, http.StatusUnauthorized, "unauthenticated", nil)
 			c.Abort()
 			return
 		}
-		claims := claimsAny.(*utils.JWTClaims)
-		// for _, role := range claims.Roles {
-		// 	if requiredRole == role {
-		// 		c.Next()
-		// 		return
-		// 	}
-		// }
-		if requiredRole == claims.Role {
+
+		claims, ok := claimsAny.(*utils.JWTClaims)
+		if !ok || claims == nil {
+			utils.ResponseError(c, http.StatusUnauthorized, "invalid session", nil)
+			c.Abort()
+			return
+		}
+
+		if strings.EqualFold(strings.TrimSpace(requiredRole), strings.TrimSpace(claims.Role)) {
 			c.Next()
 			return
 		}
