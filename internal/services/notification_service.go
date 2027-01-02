@@ -1,10 +1,14 @@
 package services
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
+	"encoding/json"
 	"fmt"
+	"io"
 	"log"
+	"net/http"
 	"net/smtp"
 	"os"
 	"strings"
@@ -168,6 +172,12 @@ func (s *NotificationService) smsWorker() {
 }
 
 func (s *NotificationService) sendGmailSMTP(job EmailJob) error {
+
+	if strings.TrimSpace(os.Getenv("BREVO_API_KEY")) != "" {
+		return sendEmailViaBrevo(job)
+	}
+	// Otherwise keep your existing SMTP / [MAILER-DEV] fallback for local testing
+
 	// Safe fallback if SMTP env vars aren't configured locally yet
 	if s.gmail.Username == "" || s.gmail.Password == "" {
 		log.Printf("[MAILER-DEV] SMTP_EMAIL not set. To=%s | Subject=%s", job.To, job.Subject)
@@ -218,6 +228,65 @@ func (s *NotificationService) sendGmailSMTP(job EmailJob) error {
 		return err
 	}
 	return client.Quit()
+}
+
+func sendEmailViaBrevo(job EmailJob) error {
+	apiKey := strings.TrimSpace(os.Getenv("BREVO_API_KEY"))
+	fromEmail := strings.TrimSpace(os.Getenv("MAIL_FROM_EMAIL"))
+	if fromEmail == "" {
+		fromEmail = strings.TrimSpace(os.Getenv("SMTP_EMAIL"))
+	}
+	if fromEmail == "" {
+		return fmt.Errorf("brevo mailer error: MAIL_FROM_EMAIL (or SMTP_EMAIL) is not set")
+	}
+
+	fromName := strings.TrimSpace(os.Getenv("MAIL_FROM_NAME"))
+	if fromName == "" {
+		fromName = strings.TrimSpace(os.Getenv("SMTP_FROM_NAME"))
+	}
+	if fromName == "" {
+		fromName = "PikaPika Atelier"
+	}
+
+	payload := map[string]any{
+		"sender": map[string]string{
+			"name":  fromName,
+			"email": fromEmail,
+		},
+		"to": []map[string]string{
+			{"email": job.To},
+		},
+		"subject":     job.Subject,
+		"htmlContent": job.HTML,
+	}
+
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+
+	req, err := http.NewRequest(http.MethodPost, "https://api.brevo.com/v3/smtp/email", bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("api-key", apiKey)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+
+	client := &http.Client{Timeout: 10 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode >= 300 {
+		respBody, _ := io.ReadAll(resp.Body)
+		return fmt.Errorf("brevo status %d: %s", resp.StatusCode, strings.TrimSpace(string(respBody)))
+	}
+
+	log.Printf("[MAILER-BREVO] Sent email to=%s | subject=%q", job.To, job.Subject)
+	return nil
 }
 
 // BuildOTPEmailHTML generates a clean branded email matching your PikaPika dusty-rose theme.
