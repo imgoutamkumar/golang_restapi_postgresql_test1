@@ -445,7 +445,7 @@ func (s *AuthService) validateOTP(target string, purpose models.OTPPurpose, otpC
 		return nil, ErrOTPExpired
 	}
 
-	valid, err := utils.CheckOtpHash(strings.TrimSpace(otpCode), record.OTPHash)
+	valid, err := utils.CheckOtpHash(record.OTPHash, strings.TrimSpace(otpCode))
 	if err != nil || !valid {
 		_ = repository.IncrementOTPAttempt(record.ID, record.MaxAttempts)
 		return nil, ErrOTPInvalid
