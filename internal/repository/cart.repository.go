@@ -109,21 +109,31 @@ func (r *cartRepository) AddOrUpdateCartItem(ctx context.Context, userID, varian
 			return errors.New("product variant is currently unavailable")
 		}
 
-		// 2. Get or create cart safely
+		// 2. Get or create cart safely (matches partial unique index ux_carts_user_active)
 		var cart models.Cart
-		if err := tx.Where("user_id = ?", userID).First(&cart).Error; err != nil {
-			if errors.Is(err, gorm.ErrRecordNotFound) {
-				cart = models.Cart{UserID: userID}
-				if err := tx.Clauses(clause.OnConflict{
-					Columns:   []clause.Column{{Name: "user_id"}},
-					DoNothing: true,
-				}).Create(&cart).Error; err != nil {
-					return err
-				}
-				if err := tx.Where("user_id = ?", userID).First(&cart).Error; err != nil {
-					return err
-				}
-			} else {
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+			Where("user_id = ?", userID).
+			First(&cart).Error; err != nil {
+			if !errors.Is(err, gorm.ErrRecordNotFound) {
+				return err
+			}
+
+			cart = models.Cart{UserID: userID}
+			if err := tx.Clauses(clause.OnConflict{
+				Columns: []clause.Column{{Name: "user_id"}},
+				TargetWhere: clause.Where{
+					Exprs: []clause.Expression{
+						clause.Expr{SQL: "deleted_at IS NULL"},
+					},
+				},
+				DoNothing: true,
+			}).Create(&cart).Error; err != nil {
+				return err
+			}
+
+			if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+				Where("user_id = ?", userID).
+				First(&cart).Error; err != nil {
 				return err
 			}
 		}
